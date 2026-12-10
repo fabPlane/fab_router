@@ -391,3 +391,67 @@ export function netConnectivity(layout: Layout, lattice: Lattice, netId: number)
 export function netIncompleteCount(layout: Layout, lattice: Lattice, netId: number): number {
   return netConnectivity(layout, lattice, netId).incomplete;
 }
+
+/** Fast single-net K-11 required connections (Kruskal MST over `netId`'s terminal components). */
+export function netRequiredConnections(layout: Layout, lattice: Lattice, netId: number): Connection[] {
+  const g = netConnectivity(layout, lattice, netId);
+  if (g.incomplete === 0) return [];
+  const list = [...g.items.values()].sort((a, b) => a.id - b.id);
+  const uf = new UnionFind();
+  for (const it of list) uf.add(it.id);
+  for (const it of list) for (const nb of g.neighbours.get(it.id) ?? []) uf.union(it.id, nb);
+  const groups = new Map<number, number[]>();
+  for (const it of list) {
+    const r = uf.find(it.id);
+    const arr = groups.get(r) ?? [];
+    arr.push(it.id);
+    groups.set(r, arr);
+  }
+  const components = [...groups.values()].sort((a, b) => a[0]! - b[0]!);
+  const terminal: number[] = [];
+  components.forEach((c, i) => {
+    if (c.some((id) => {
+      const it = g.items.get(id)!;
+      return it.cat === "pad" || (it.cat === "pour" && (it.ref as Pour).origin !== "prior");
+    })) terminal.push(i);
+  });
+  if (terminal.length < 2) return [];
+  interface Anchor { p: Pt; id: number }
+  const comps: Anchor[][] = terminal.map((ci) => {
+    const anchors: Anchor[] = [];
+    for (const id of components[ci]!) {
+      const it = g.items.get(id);
+      if (it) for (const p of anchorsOf(it)) anchors.push({ p, id });
+    }
+    return anchors;
+  });
+  interface Edge { d2: number; idA: number; idB: number; a: number; b: number }
+  const edges: Edge[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    for (let j = i + 1; j < comps.length; j++) {
+      let best: Edge | undefined;
+      for (const x of comps[i]!) {
+        for (const y of comps[j]!) {
+          const d2 = dist2PtPt(x.p, y.p);
+          if (best && d2 > best.d2) continue;
+          const idA = Math.min(x.id, y.id), idB = Math.max(x.id, y.id);
+          if (!best || d2 < best.d2 || idA < best.idA || (idA === best.idA && idB < best.idB)) {
+            best = { d2, idA, idB, a: i, b: j };
+          }
+        }
+      }
+      if (best) edges.push(best);
+    }
+  }
+  edges.sort((x, y) => x.d2 - y.d2 || x.idA - y.idA || x.idB - y.idB);
+  const kuf = new UnionFind();
+  comps.forEach((_, i) => kuf.add(i));
+  const out: Connection[] = [];
+  for (const e of edges) {
+    if (kuf.find(e.a) === kuf.find(e.b)) continue;
+    kuf.union(e.a, e.b);
+    out.push({ net: netId, from: e.idA, to: e.idB, airlineLu: Math.sqrt(e.d2) });
+    if (out.length === comps.length - 1) break;
+  }
+  return out;
+}

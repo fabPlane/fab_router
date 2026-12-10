@@ -33,9 +33,9 @@ const BOARDS: Board[] = [
 
 // Recorded fingerprints. Regenerate deliberately only when a route is meant to change.
 const RECORDED: Record<string, string> = {
-  "dac2020-bm08": "581b685adc3387c81eea3c5cfa6eb2e9aae607da7faf548de6b7ceafab90a2b8",
-  "issue026-j2": "9b1c7df9156527005d8d07357e0417a6da5fa4d71f1db0f7959b777ed08060ba",
-  "min-fr-test": "d489f0cece73dfb7c24d2a858c5ba7f9c325591e6bd2200a27e23ac7fd72f0d8",
+  "dac2020-bm08": "6deceae9bc3028de66c51b2efc0d8b8b7756ea6ea171a765d75b62c24b1ad37f",
+  "issue026-j2": "f1f0c1ad24dfe2941ffda9158d731c5a44ff24e691f30e103d12c297cc28b147",
+  "min-fr-test": "4536fd30fc2edadf02c3e343132358a0d7fcc43cd4a34ed8e78a4aab5f1ade8d",
   "ecc83": "6259e1577b55e2e47c86958020366794c5fc8c541325a603f4ed4f4feaedf962",
 };
 

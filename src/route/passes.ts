@@ -667,29 +667,41 @@ function routeToPours(
   profile: Profile, ignore: IgnoreSet, deadline: number | undefined,
 ): boolean {
   interface Target { sheet: number; pt: Pt; d: number }
-  const targets: Target[] = [];
+  const sameTargets: Target[] = [];
+  const crossTargets: Target[] = [];
   for (const pour of pours) {
-    if (!srcSheets.includes(pour.sheet)) continue;
     const v = nearestVertex(pour.outline, srcPt);
     const c = centroid(pour.outline);
-    targets.push({ sheet: pour.sheet, pt: v, d: dist2PtPt(v, srcPt) });
-    targets.push({ sheet: pour.sheet, pt: c, d: dist2PtPt(c, srcPt) });
+    const list = srcSheets.includes(pour.sheet) ? sameTargets : crossTargets;
+    list.push({ sheet: pour.sheet, pt: v, d: dist2PtPt(v, srcPt) });
+    list.push({ sheet: pour.sheet, pt: c, d: dist2PtPt(c, srcPt) });
   }
-  if (targets.length === 0) return false;
-  targets.sort((a, b) => a.d - b.d);
-  // 1) Try fast straight/L probes across the nearest 12 targets (microseconds).
-  for (const t of targets.slice(0, 12)) {
+  sameTargets.sort((a, b) => a.d - b.d);
+  // 1) Try fast straight/L probes across the nearest 12 same-Sheet targets (microseconds).
+  for (const t of sameTargets.slice(0, 12)) {
     if (fastProbe(ctx, net, t.sheet, srcPt, t.pt, profile, ignore)) return true;
   }
-  // 2) Try bounded A* on only the nearest 3 targets (avoiding 24-search blowups on 1,000-pour SRJ boards).
+  // 2) Try bounded A* on the nearest 3 same-Sheet targets.
   const soft = ctx.settings.ripupEnabled && ctx.ripupActive;
-  for (let i = 0; i < Math.min(3, targets.length); i++) {
-    const t = targets[i]!;
+  for (let i = 0; i < Math.min(3, sameTargets.length); i++) {
+    const t = sameTargets[i]!;
     const coarse = i > 0;
     if (tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, false, undefined, coarse)) return true;
     if (soft && tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, true, undefined, coarse)) return true;
     if (deadline !== undefined && now() > deadline) return false;
     if (abortRequested(ctx)) return false;
+  }
+  // 3) Cross-Sheet Prior Pour fallback: when the nearest Prior copper sits on another Sheet, allow
+  //    a bounded layered search (via drop) onto the closest 2 targets.
+  const viasOk = ctx.settings.viasAllowed && profile.barrelForms.length > 0 && ctx.settings.maxItems === undefined;
+  if (viasOk && crossTargets.length > 0 && srcSheets.length > 0) {
+    crossTargets.sort((a, b) => a.d - b.d);
+    for (const t of crossTargets.slice(0, 2)) {
+      if (tryRouteLayered(ctx, net, srcPt, t.pt, srcSheets, [t.sheet], profile, ignore, deadline, false, undefined, true)) return true;
+      if (soft && tryRouteLayered(ctx, net, srcPt, t.pt, srcSheets, [t.sheet], profile, ignore, deadline, true, undefined, true)) return true;
+      if (deadline !== undefined && now() > deadline) return false;
+      if (abortRequested(ctx)) return false;
+    }
   }
   return false;
 }
@@ -922,6 +934,7 @@ function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from:
         minCost,
         bendCost,
         reachGoal,
+        hWeight: soft ? 1.25 : 1.04,
         maxPops: Math.min(coarseOnly ? 6_000 : soft ? 12_000 : MAX_POPS, Math.max(4000, cells)),
         ...(deadline !== undefined ? { deadline } : {}),
         ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
@@ -1299,6 +1312,7 @@ function tryRouteLayered(
       const res = aStarLayered(space, {
         starts, goalCell: goal, goalLayers, region, dirs, stepCost, minCost,
         bendCost, viaFloor: viaCost, reachGoal,
+        hWeight: soft ? 1.25 : 1.06,
         maxPops: Math.min(soft ? 20_000 : MAX_POPS, Math.max(6000, cells)),
         ...(deadline !== undefined ? { deadline } : {}),
         ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
@@ -2009,7 +2023,14 @@ function runLegacyPasses(ctx: RouteCtx): PassOutcome {
     if (abortRequested(ctx)) { aborted = true; stoppedBy = "abort"; break; }
     if (timeUp(ctx)) { timedOut = true; stoppedBy = "timeBudget"; break; }
 
-    const connections = orderConnections(ctx, connectionsOf(ctx), rescueMode && pass > 0);
+    const rawConns = connectionsOf(ctx);
+    // On pass 0 (stabilising greedy pass), route short local pin-to-pin connections first so they
+    // take clean 0-via straight runs before long cross-board nets slice through dense pin fields.
+    // From pass 2 onward, prioritise previously-failed connections (Nair difficulty order) so
+    // chronically congested nets route ahead of newly-ripped easy neighbours.
+    const connections = pass === 0 && maxItems === undefined
+      ? rawConns.slice().sort((a, b) => (a.airlineLu - b.airlineLu) || (a.net - b.net) || (a.from - b.from) || (a.to - b.to))
+      : orderConnections(ctx, rawConns, (rescueMode || pass >= 2) && pass > 0);
     const cur = connections.length;
     // "Progress" is a drop in the fewest-incomplete seen (settings.md): negotiated congestion can
     // re-complete ripped nets every pass without ever improving, so counting Track insertions would

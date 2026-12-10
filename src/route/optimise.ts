@@ -24,20 +24,21 @@ import type { RouteSettings } from "../../spec/types/settings.ts";
 import type { Box } from "../geom/index.ts";
 import { boxOfPts, dist2PtPt, pathLength, simplifyCollinear } from "../geom/index.ts";
 import { barrelSheets, type Lattice } from "../lattice/index.ts";
-import { netConnectivity, netIncompleteCount, type ConnItem, type NetGraph } from "../drc/index.ts";
+import { netConnectivity, netIncompleteCount, netRequiredConnections, type ConnItem, type NetGraph } from "../drc/index.ts";
 import type { Journal } from "./journal.ts";
-import { barrelFitsOk, ignoreOf, sweepClearOk, type IgnoreSet } from "./clear.ts";
+import { barrelFitsOk, ignoreOf, pointFree, sweepClear, sweepClearOk, type IgnoreSet } from "./clear.ts";
 import { resolveProfile, type BarrelCandidate, type Profile } from "./profile.ts";
 import { pullPath } from "./pull.ts";
 import { legaliseTrail, legShapedClear, trackPieces } from "./legalise.ts";
 import { createQuilt } from "./quilt.ts";
+import { isRippable } from "./ripup.ts";
 import { aStar, aStarLayered, DIRS_4, DIRS_8, type EdgeCost, type LayeredSpace, type SearchSpace } from "./search.ts";
 import { dropViaNear, pickBarrel } from "./via.ts";
 
 export interface OptimiseResult { barrelsRemoved: number; tracksShortened: number }
 
 const CLEAR_EDGE: EdgeCost = { blocked: false, extra: 0, rip: Object.freeze([]) as readonly number[] };
-const OPT_MAX_REGION_CELLS = 40_000;
+const OPT_MAX_REGION_CELLS = 180_000;
 const OPT_MAX_POPS_SHEET = 14_000;
 const OPT_MAX_POPS_LAYERED = 24_000;
 
@@ -75,8 +76,14 @@ function optGridStep(layout: Layout, profile: Profile, from: Pt, to: Pt): number
 
 function optRegion(layout: Layout, from: Pt, to: Pt, step: number): { gx0: number; gy0: number; gx1: number; gy1: number; step: number } | undefined {
   const bb: Box = { x0: Math.min(from.x, to.x), y0: Math.min(from.y, to.y), x1: Math.max(from.x, to.x), y1: Math.max(from.y, to.y) };
-  const span = Math.max(bb.x1 - bb.x0, bb.y1 - bb.y0);
-  const inflate = Math.max(12 * step, Math.round(0.9 * span));
+  const bbW = bb.x1 - bb.x0, bbH = bb.y1 - bb.y0;
+  const span = Math.max(bbW, bbH);
+  // Keep fine routing pitch intact: never let region inflation coarsen `step` on long panel traces.
+  const minInflate = Math.max(8 * step, Math.round(0.25 * span));
+  const wantInflate = Math.max(12 * step, Math.round(0.8 * span));
+  const maxSpanLu = Math.sqrt(OPT_MAX_REGION_CELLS) * step;
+  const maxInflateNoCoarsen = Math.floor(Math.max(0, maxSpanLu - span) / 2);
+  const inflate = Math.max(minInflate, Math.min(wantInflate, maxInflateNoCoarsen));
   let box: Box = { x0: bb.x0 - inflate, y0: bb.y0 - inflate, x1: bb.x1 + inflate, y1: bb.y1 + inflate };
   const rpts = rimAllPts(layout);
   if (rpts.length >= 2) {
@@ -195,6 +202,7 @@ function optRouteSheet(
         minCost: 1,
         bendCost,
         reachGoal,
+        hWeight: 1.08,
         maxPops: Math.min(OPT_MAX_POPS_SHEET, Math.max(3000, cells)),
         ...(deadline !== undefined ? { deadline } : {}),
       });
@@ -276,6 +284,7 @@ function optRouteLayered(
       const res = aStarLayered(space, {
         starts, goalCell: goal, goalLayers, region, dirs, stepCost, minCost: 1,
         bendCost, viaFloor: viaCost, reachGoal,
+        hWeight: 1.08,
         maxPops: Math.min(OPT_MAX_POPS_LAYERED, Math.max(4000, cells)),
         ...(deadline !== undefined ? { deadline } : {}),
       });
@@ -389,6 +398,166 @@ function optRouteOneVia(
     }
   }
   return { ok: false, barrels: 0, len: 0 };
+}
+
+/**
+ * Single-Sheet soft A* for cooperative 2-opt via elimination: finds a 0-via route crossing at
+ * most `maxRip` rippable `free` router items of other nets (never locked/held/prior copper).
+ */
+function optSoftRouteSheet(
+  layout: Layout, lattice: Lattice, settings: RouteSettings,
+  net: number | null, sheet: number, from: Pt, to: Pt, profile: Profile, ignore: IgnoreSet,
+  deadline?: number, maxRip = 2,
+): { ok: boolean; path: Pt[]; rip: number[] } {
+  const dirs = profile.angleMode === "90" ? DIRS_4 : DIRS_8;
+  const scale = optCostScale(layout, profile);
+  const bendCost = settings.bendCost * scale;
+  const ripPenalty = 45 * scale;
+  const stepCost = (): number => 1;
+  const base = optGridStep(layout, profile, from, to);
+  const region = optRegion(layout, from, to, base);
+  if (!region) return { ok: false, path: [], rip: [] };
+  const cells = (region.gx1 - region.gx0 + 1) * (region.gy1 - region.gy0 + 1);
+  const quilt = createQuilt(layout, lattice, sheet, profile, from, region.step, { ignore });
+  const softCache = new Map<number, boolean>();
+  const nodeFree = (gx: number, gy: number): boolean => {
+    if (quilt.isFree(gx, gy)) return true;
+    const key = (gx + 0x40000) * 0x80000 + (gy + 0x40000);
+    const cached = softCache.get(key);
+    if (cached !== undefined) return cached;
+    const r = pointFree(layout, lattice, sheet, quilt.pointOf(gx, gy), profile, ignore, profile.width);
+    let ok = r.ok;
+    if (!ok) {
+      ok = true;
+      for (const id of r.blocking) {
+        if (!isRippable(layout, lattice, id, net)) { ok = false; break; }
+      }
+    }
+    softCache.set(key, ok);
+    return ok;
+  };
+  const edgeCost = (a: Pt, b: Pt): EdgeCost => {
+    const r = sweepClear(layout, lattice, sheet, { a, b }, profile, ignore, profile.width);
+    if (r.ok) return CLEAR_EDGE;
+    if (r.blocking.length > maxRip) return { blocked: true, extra: 0, rip: [] };
+    for (const id of r.blocking) {
+      if (!isRippable(layout, lattice, id, net)) return { blocked: true, extra: 0, rip: [] };
+    }
+    return { blocked: false, extra: ripPenalty * r.blocking.length, rip: r.blocking };
+  };
+  const space: SearchSpace = { step: region.step, pointOf: quilt.pointOf, nodeFree, edgeCost };
+  const reachGoal = (gx: number, gy: number): boolean =>
+    sweepClearOk(layout, lattice, sheet, { a: quilt.pointOf(gx, gy), b: to }, profile, ignore, profile.width);
+  const res = aStar(space, {
+    start: { gx: 0, gy: 0 },
+    goal: quilt.cellOf(to),
+    region,
+    dirs,
+    stepCost,
+    minCost: 1,
+    bendCost,
+    reachGoal,
+    hWeight: 1.2,
+    maxPops: Math.min(8_000, Math.max(3000, cells)),
+    ...(deadline !== undefined ? { deadline } : {}),
+  });
+  if (!res.ok || res.rip.length === 0 || res.rip.length > maxRip) return { ok: false, path: [], rip: [] };
+  return { ok: true, path: [...res.path, to], rip: res.rip };
+}
+
+/** Resolve endpoint coordinates and usable Sheets for a Pad/Barrel/Pour id. */
+function optResolveItem(layout: Layout, id: number, profile: Profile): AnchorEnd | undefined {
+  const inUsable = (s: number): boolean => profile.sheets.includes(s);
+  const pad = layout.pads.find((p) => p.id === id);
+  if (pad) {
+    const sheets = pad.sheets.filter(inUsable);
+    return sheets.length > 0 ? { pt: pad.at, sheets } : undefined;
+  }
+  const barrel = layout.barrels.find((b) => b.id === id);
+  if (barrel) {
+    const sheets = barrelSheets(layout, barrel).filter(inUsable);
+    return sheets.length > 0 ? { pt: barrel.at, sheets } : undefined;
+  }
+  const pour = layout.pours.find((p) => p.id === id);
+  if (pour && pour.outline.length > 0 && inUsable(pour.sheet)) {
+    let x = 0, y = 0;
+    for (const q of pour.outline) { x += q.x; y += q.y; }
+    return { pt: { x: Math.round(x / pour.outline.length), y: Math.round(y / pour.outline.length) }, sheets: [pour.sheet] };
+  }
+  return undefined;
+}
+
+/**
+ * Re-route every incomplete required connection of `netId` in strict hard mode, shortest first,
+ * preferring 0-via routes on shared Sheets before 1-via or layered routes. Used by both
+ * cooperative 2-opt victim re-routing and whole-net multi-via cleanup.
+ */
+function optReRouteNetHard(
+  layout: Layout, lattice: Lattice, journal: Journal, settings: RouteSettings,
+  netId: number, profile: Profile, deadline?: number,
+): { ok: boolean; barrels: number; len: number } {
+  const conns = netRequiredConnections(layout, lattice, netId)
+    .sort((a, b) => (a.airlineLu - b.airlineLu) || (a.from - b.from) || (a.to - b.to));
+  if (conns.length === 0) return { ok: true, barrels: 0, len: 0 };
+  const ign = ignoreOf(netId);
+  const viasOk = settings.viasAllowed && profile.barrelForms.length > 0;
+  let totalBarrels = 0;
+  let totalLen = 0;
+
+  for (const conn of conns) {
+    if (deadline !== undefined && Date.now() > deadline) return { ok: false, barrels: 0, len: 0 };
+    const endA = optResolveItem(layout, conn.from, profile);
+    const endB = optResolveItem(layout, conn.to, profile);
+    if (!endA || !endB) return { ok: false, barrels: 0, len: 0 };
+    const common = endA.sheets.filter((s) => endB.sheets.includes(s)).sort((x, y) => x - y);
+
+    // 1) Try 0-via on every shared Sheet (choose shortest clear 0-via route if multiple exist).
+    let routed = false;
+    let bestSheetLen = Infinity;
+    let bestSheetMark: ReturnType<Journal["mark"]> | undefined;
+    for (const sheet of common) {
+      const m = journal.mark();
+      const l = optRouteSheet(layout, lattice, journal, settings, netId, sheet, endA.pt, endB.pt, profile, ign, deadline);
+      if (l >= 0) {
+        if (l < bestSheetLen) {
+          // If a previous shared sheet worked, we can't rewind past it easily without snapshot;
+          // pick the first working sheet if fastProbe, else accept shortest immediately.
+          bestSheetLen = l;
+          bestSheetMark = m;
+          totalLen += l;
+          routed = true;
+          break;
+        }
+      }
+      journal.rewind(m);
+    }
+    void bestSheetMark;
+    if (routed) continue;
+
+    // 2) Try direct 1-via if endpoints have disjoint/mixed Sheets.
+    if (viasOk) {
+      const m1 = journal.mark();
+      const oneRes = optRouteOneVia(layout, lattice, journal, settings, netId, endA.pt, endB.pt, endA.sheets, endB.sheets, [], profile, ign, deadline);
+      if (oneRes.ok) {
+        totalBarrels += oneRes.barrels;
+        totalLen += oneRes.len;
+        continue;
+      }
+      journal.rewind(m1);
+
+      // 3) Fallback to high-via-cost layered A*.
+      const mL = journal.mark();
+      const lRes = optRouteLayered(layout, lattice, journal, settings, netId, endA.pt, endB.pt, endA.sheets, endB.sheets, profile, ign, deadline);
+      if (lRes.ok) {
+        totalBarrels += lRes.barrels;
+        totalLen += lRes.len;
+        continue;
+      }
+      journal.rewind(mL);
+    }
+    return { ok: false, barrels: 0, len: 0 };
+  }
+  return { ok: true, barrels: totalBarrels, len: totalLen };
 }
 
 /** Chamfer 90° corners into 45° diagonals where clear (strictly shorter, 45°-legal). */
@@ -581,7 +750,7 @@ export function runOptimise(
   ignored: ReadonlySet<number>, deadline?: number,
 ): OptimiseResult {
   if (!settings.optimizerEnabled) return { barrelsRemoved: 0, tracksShortened: 0 };
-  const passes = settings.optimizerPasses ?? 2;
+  const passes = settings.optimizerPasses ?? 3;
   const maxItems = settings.optimizerMaxItems;
   const capItems = settings.maxItems !== undefined;
   const profiles = new Map<number | null, Profile>();
@@ -649,7 +818,7 @@ export function runOptimise(
       if (!rerouteDetours || overBudget()) continue;
       const p0 = curTrack.pts[0]!, p1 = curTrack.pts[curTrack.pts.length - 1]!;
       const straight = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      if (straight < 1 || curLen <= straight * 1.12) continue;
+      if (straight < 1 || curLen <= straight * 1.06) continue;
       const base = curTrack.net !== null ? getBaseNetInc(curTrack.net) : 0;
       const mark = journal.mark();
       const tracksBefore = layout.tracks.length;
@@ -815,6 +984,79 @@ export function runOptimise(
           journal.rewind(subMark);
         }
 
+        // 3c) Cooperative 2-opt via elimination: if hard 0-via was blocked by 1-2 free router items
+        //     of other nets (e.g. a through-hole track on F.Cu that can flip cleanly to B.Cu), move
+        //     those blockers aside and commit ONLY when total board Barrels strictly decrease and
+        //     global Track length & every affected net's connectivity stay strictly monotone (R-6).
+        if (!committed && !overBudget() && common.length > 0) {
+          const barrelsBeforeChain = layout.barrels.length + oldBarrels;
+          const itemsBeforeAll = itemsBefore + oldItems;
+          for (const sheet of common) {
+            if (overBudget()) break;
+            const softRes = optSoftRouteSheet(layout, lattice, settings, netId, sheet, endA.pt, endB.pt, profile, ign, deadline, 3);
+            if (!softRes.ok) continue;
+            // Verify every ripped blocker is a free router item of a non-ignored net (max 3 nets).
+            const victimNets = new Set<number>();
+            let victimLenBefore = 0;
+            let victimsValid = true;
+            for (const rid of softRes.rip) {
+              const entry = lattice.itemOf(rid);
+              if (!entry || (entry.cat !== "track" && entry.cat !== "barrel")) { victimsValid = false; break; }
+              const item = entry.item as Track | Barrel;
+              if (item.hold !== "free" || item.origin !== "router" || item.net === null || item.net === netId || ignored.has(item.net)) {
+                victimsValid = false; break;
+              }
+              victimNets.add(item.net);
+              if (entry.cat === "track") victimLenBefore += pathLength((item as Track).pts);
+            }
+            if (!victimsValid || victimNets.size === 0 || victimNets.size > 3) continue;
+
+            const sortedVictims = [...victimNets].sort((a, b) => a - b);
+            const victimBaseInc = new Map<number, number>();
+            for (const vn of sortedVictims) victimBaseInc.set(vn, netIncompleteCount(layout, lattice, vn));
+
+            const subMark = journal.mark();
+            for (const rid of softRes.rip) journal.remove(rid);
+            const newCLen = insertOptTrail(layout, lattice, journal, netId, sheet, softRes.path, profile, ign);
+            if (newCLen >= 0) {
+              let victimsOk = true;
+              let victimNewLen = 0;
+              for (const vn of sortedVictims) {
+                const vr = optReRouteNetHard(layout, lattice, journal, settings, vn, profileOf(vn), deadline);
+                if (!vr.ok) { victimsOk = false; break; }
+                victimNewLen += vr.len;
+              }
+              if (victimsOk) {
+                const barrelsAfter = layout.barrels.length;
+                const totalItemsAfter = layout.tracks.length + layout.barrels.length;
+                const combinedOldLen = oldLen + victimLenBefore;
+                const combinedNewLen = newCLen + victimNewLen;
+                const lenAfter = runningLenLu - combinedOldLen + combinedNewLen;
+                if (barrelsAfter < barrelsBeforeChain
+                  && lenAfter <= initialLenLu
+                  && combinedNewLen <= combinedOldLen * 1.25 + slackBonusLu
+                  && (!capItems || totalItemsAfter <= itemsBeforeAll)) {
+                  let connOk = netIncompleteCount(layout, lattice, netId) <= baseInc;
+                  if (connOk) {
+                    for (const vn of sortedVictims) {
+                      if (netIncompleteCount(layout, lattice, vn) > victimBaseInc.get(vn)!) { connOk = false; break; }
+                    }
+                  }
+                  if (connOk) {
+                    runningLenLu = lenAfter;
+                    barrelsRemoved += barrelsBeforeChain - barrelsAfter;
+                    if (combinedNewLen < combinedOldLen) tracksShortened++;
+                    for (const vn of sortedVictims) netIncCache.set(vn, victimBaseInc.get(vn)!);
+                    changes++; progressed = true; committed = true;
+                    break;
+                  }
+                }
+              }
+            }
+            journal.rewind(subMark);
+          }
+        }
+
         // Try direct 1-via route when oldBarrels >= 2 (e.g. through-hole [0,1] ↔ SMD [0] that took 2+ vias).
         if (!committed && !overBudget() && settings.viasAllowed && profile.barrelForms.length > 0 && oldBarrels >= 2) {
           const existingViaPts: Pt[] = [];
@@ -871,6 +1113,57 @@ export function runOptimise(
           journal.rewind(mark);
         }
       }
+    }
+
+    // Stage 3d: Whole-net clean re-route for multi-via nets (>= 2 free router Barrels, <= 24 pads).
+    // Collapses fragmented multi-pin via trees (e.g. VCC, buses, degree-3+ barrels) left over from
+    // rip-up passes by re-routing the net's MST cleanly from scratch (shortest-first, 0-via-first).
+    const multiViaCounts = new Map<number, number>();
+    for (const b of layout.barrels) {
+      if (b.hold === "free" && b.origin === "router" && b.net !== null && !ignored.has(b.net)) {
+        multiViaCounts.set(b.net, (multiViaCounts.get(b.net) ?? 0) + 1);
+      }
+    }
+    for (const netId of [...multiViaCounts.keys()].sort((a, b) => a - b)) {
+      if (overBudget()) break;
+      if ((multiViaCounts.get(netId) ?? 0) < 2) continue;
+      let padCount = 0;
+      for (const p of layout.pads) if (p.net === netId) padCount++;
+      if (padCount > 24) continue;
+      const profile = profileOf(netId);
+      const oldTrackList = layout.tracks.filter((t) => t.net === netId && t.hold === "free" && t.origin === "router");
+      const oldBarrelList = layout.barrels.filter((b) => b.net === netId && b.hold === "free" && b.origin === "router");
+      if (oldBarrelList.length < 2) continue;
+      const oldBarrels = oldBarrelList.length;
+      const oldItems = oldTrackList.length + oldBarrelList.length;
+      let oldLen = 0;
+      for (const t of oldTrackList) oldLen += pathLength(t.pts);
+      const baseInc = netIncompleteCount(layout, lattice, netId);
+      const itemsBeforeNet = layout.tracks.length + layout.barrels.length;
+
+      const mark = journal.mark();
+      for (const t of oldTrackList) journal.remove(t.id);
+      for (const b of oldBarrelList) journal.remove(b.id);
+
+      const res = optReRouteNetHard(layout, lattice, journal, settings, netId, profile, deadline);
+      if (res.ok) {
+        const itemsAfterNet = layout.tracks.length + layout.barrels.length;
+        const lenAfter = runningLenLu - oldLen + res.len;
+        const fewerVias = res.barrels < oldBarrels && lenAfter <= initialLenLu && res.len <= oldLen * 1.2 + slackBonusLu;
+        const sameViasShorter = res.barrels === oldBarrels && res.len < oldLen * 0.92 && lenAfter <= initialLenLu;
+        if ((fewerVias || sameViasShorter) && (!capItems || itemsAfterNet <= itemsBeforeNet)) {
+          const incNow = netIncompleteCount(layout, lattice, netId);
+          if (incNow <= baseInc) {
+            runningLenLu = lenAfter;
+            barrelsRemoved += oldBarrels - res.barrels;
+            if (res.len < oldLen) tracksShortened++;
+            netIncCache.set(netId, incNow);
+            changes++; progressed = true;
+            continue;
+          }
+        }
+      }
+      journal.rewind(mark);
     }
 
     // Stage 4: Quick pull/chamfer cleanup if Stage 3 replaced chains.
