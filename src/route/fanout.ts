@@ -10,7 +10,7 @@
  *
  * Public surface: FanoutOutcome, runFanout.
  */
-import type { Layout, Pad, Pt } from "../../spec/types/layout.ts";
+import type { Layout, Pad, Pour, Pt } from "../../spec/types/layout.ts";
 import type { RouteSettings } from "../../spec/types/settings.ts";
 import type { Lattice } from "../lattice/index.ts";
 import { connectivity } from "../drc/index.ts";
@@ -65,11 +65,15 @@ export function runFanout(layout: Layout, lattice: Lattice, journal: Journal, se
   return { escaped, addedItems: added() };
 }
 
-/** True when the Pad already has a same-net Track / Barrel / Pour touching it. */
+/** True when the Pad already has a same-net Track / Barrel / non-prior Pour touching it. */
 function isEscaped(conn: ReturnType<typeof connectivity>, pad: Pad): boolean {
   for (const nb of conn.neighbours(pad.id)) {
-    const cat = conn.items.get(nb)?.cat;
-    if (cat === "track" || cat === "barrel" || cat === "pour") return true;
+    const it = conn.items.get(nb);
+    if (!it) continue;
+    if (it.cat === "track" || it.cat === "barrel") return true;
+    // SRJ pad copper is imported as a Prior Pour (`origin: "prior"`): sitting on its own pad
+    // obstacle does NOT escape an SMD pad to another layer.
+    if (it.cat === "pour" && (it.ref as Pour).origin !== "prior") return true;
   }
   return false;
 }
@@ -88,7 +92,8 @@ function escapePadWithVia(layout: Layout, lattice: Lattice, journal: Journal, pa
   journal.addBarrel({ net: pad.net, at: drop.at, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
   if (drop.stub.length >= 2) {
     const los = (a: Pt, b: Pt): boolean => sweepClear(layout, lattice, padSheet, { a, b }, profile, ignore, profile.width).ok;
-    const leg = legaliseTrail(layout, lattice, padSheet, pullPath(drop.stub, los), profile, ignore, false);
+    let leg = legaliseTrail(layout, lattice, padSheet, pullPath(drop.stub, los), profile, ignore, false);
+    if (!leg.ok) leg = legaliseTrail(layout, lattice, padSheet, drop.stub, profile, ignore, false);
     if (!leg.ok) { journal.rewind(mark); return false; }
     for (const piece of trackPieces(leg.pts, leg.widths)) {
       if (piece.pts.length < 2) continue;

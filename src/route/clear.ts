@@ -274,4 +274,69 @@ export function barrelFits(layout: Layout, lattice: Lattice, at: Pt, candidate: 
   return { ok: blocking.length === 0, blocking };
 }
 
+/**
+ * Fast boolean clearance check for `seg` on `sheet`: identical to `sweepClear(...).ok` but
+ * short-circuits on the first blocking hit with zero Lattice result allocation or sorting.
+ */
+export function sweepClearOk(layout: Layout, lattice: Lattice, sheet: number, seg: Seg, profile: Profile, ignore: IgnoreSet, width = profile.width): boolean {
+  const r = width / 2;
+  const leg: Shape = seg.a.x === seg.b.x && seg.a.y === seg.b.y ? { kind: "disk", c: seg.a, r } : { kind: "capsule", a: seg.a, b: seg.b, r };
+  const q: Dop8 = dop8OfPts([seg.a, seg.b], r + margin(profile, profile.trackKind, layout));
+  const subject: Subject = { shapes: [leg], kind: profile.trackKind, cat: "track" };
+  const ref: LatticeItemRef = { id: 0 };
+  if (lattice.sweepAny(sheet, q, true, (id, legIdx) => {
+    ref.id = id;
+    if (legIdx === undefined) delete ref.leg; else ref.leg = legIdx;
+    return hitBlocks(layout, lattice, sheet, ref, subject, profile, ignore, false);
+  })) return false;
+  if (layout.rim && !withinRim(layout.rim, subject.shapes)) return false;
+  return true;
+}
+
+/** Fast boolean equivalent of `pointFree(...).ok`. */
+export function pointFreeOk(layout: Layout, lattice: Lattice, sheet: number, p: Pt, profile: Profile, ignore: IgnoreSet, width = profile.width): boolean {
+  return sweepClearOk(layout, lattice, sheet, { a: p, b: p }, profile, ignore, width);
+}
+
+/** Fast boolean equivalent of `barrelFits(...).ok`; short-circuits on the first blocking Sheet/hit. */
+export function barrelFitsOk(layout: Layout, lattice: Lattice, at: Pt, candidate: BarrelCandidate | number, profile: Profile, ignore: IgnoreSet): boolean {
+  const formId = typeof candidate === "number" ? candidate : candidate.form;
+  const form = formOf(layout, formId);
+  if (!form) return false;
+  const kind = typeof candidate === "number" ? profile.barrelKind : candidate.kind;
+  const attach = typeof candidate === "number" ? form.attachAllowed : candidate.attach;
+  const placement = { mirror: false, rotationDeg: 0, at };
+  let drill: DrillDisk | undefined;
+  if (form.drill && form.drill.diameter > 0) {
+    const lo = Math.min(form.drill.fromSheet, form.drill.toSheet), hi = Math.max(form.drill.fromSheet, form.drill.toSheet);
+    drill = { c: at, r: form.drill.diameter / 2, fromSheet: lo, toSheet: hi };
+  }
+  const m = margin(profile, kind, layout);
+  const sheetSet = new Set<number>(form.perSheet.keys());
+  if (drill && profile.holeClearance > 0) for (const s of layout.stack) sheetSet.add(s.id);
+  const copper: Shape[] = [];
+  const db = drill ? dop8OfPts([at], drill.r) : undefined;
+  const ref: LatticeItemRef = { id: 0 };
+  for (const sheet of sheetSet) {
+    const shapes: Shape[] = [];
+    for (const s of form.perSheet.get(sheet) ?? []) shapes.push(...transformShape(s, placement));
+    copper.push(...shapes);
+    const subject: Subject = drill ? { shapes, kind, cat: "barrel", drill } : { shapes, kind, cat: "barrel" };
+    let bounds: Box | undefined = boundsOfShapes(shapes);
+    if (db && drill && profile.holeClearance > 0) {
+      bounds = bounds ? { x0: Math.min(bounds.x0, db.x0), y0: Math.min(bounds.y0, db.y0), x1: Math.max(bounds.x1, db.x1), y1: Math.max(bounds.y1, db.y1) } : db;
+    }
+    if (!bounds) continue;
+    const eb = boxExpand(bounds, m);
+    const q: Dop8 = { x0: eb.x0, y0: eb.y0, x1: eb.x1, y1: eb.y1, s0: -Infinity, s1: Infinity, d0: -Infinity, d1: Infinity };
+    if (lattice.sweepAny(sheet, q, false, (id, legIdx) => {
+      ref.id = id;
+      if (legIdx === undefined) delete ref.leg; else ref.leg = legIdx;
+      return hitBlocks(layout, lattice, sheet, ref, subject, profile, ignore, attach);
+    })) return false;
+  }
+  if (layout.rim && !withinRim(layout.rim, copper)) return false;
+  return true;
+}
+
 export { RIM_ID };

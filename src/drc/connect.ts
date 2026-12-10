@@ -267,3 +267,127 @@ export function incompleteCount(conn: Connectivity, netId: number): number {
   const nc = conn.nets[netId];
   return nc ? Math.max(0, nc.terminal.length - 1) : 0;
 }
+
+export interface NetGraph {
+  net: number;
+  items: Map<number, ConnItem>;
+  neighbours: Map<number, number[]>;
+  incomplete: number;
+}
+
+/**
+ * Single-net connectivity and join graph — exact same K-01..K-14 semantics as `connectivity()`,
+ * restricted to items of `netId`. Because joins are strictly same-net, mutating only items of
+ * `netId` cannot affect any other net, making this O(items in net) instead of O(whole board).
+ */
+export function netConnectivity(layout: Layout, lattice: Lattice, netId: number): NetGraph {
+  const items = new Map<number, ConnItem>();
+  const list: ConnItem[] = [];
+  const add = (cat: ItemCat, ref: Pad | Barrel | Track | Pour) => {
+    if (ref.net !== netId) return;
+    const it: ConnItem = { id: ref.id, cat, net: netId, ref };
+    items.set(ref.id, it);
+    list.push(it);
+  };
+  for (const p of layout.pads) add("pad", p);
+  for (const b of layout.barrels) add("barrel", b);
+  for (const t of layout.tracks) add("track", t);
+  for (const p of layout.pours) add("pour", p);
+
+  const regions = new Map<number, PourRegion>();
+  const regionOf = (p: Pour): PourRegion => {
+    let r = regions.get(p.id);
+    if (!r) { r = pourRegion(p); regions.set(p.id, r); }
+    return r;
+  };
+
+  const joined = new Set<number>();
+  const neighbours = new Map<number, number[]>();
+  const join = (a: number, b: number) => {
+    const key = pairKey(a, b);
+    if (joined.has(key)) return;
+    joined.add(key);
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    (neighbours.get(lo) ?? neighbours.set(lo, []).get(lo)!).push(hi);
+    (neighbours.get(hi) ?? neighbours.set(hi, []).get(hi)!).push(lo);
+  };
+
+  const sheetsOf = (it: ConnItem): number[] => {
+    switch (it.cat) {
+      case "pad": return (it.ref as Pad).sheets.slice();
+      case "barrel": return barrelSheets(layout, it.ref as Barrel);
+      case "track": return (it.ref as Track).pts.length > 0 ? [(it.ref as Track).sheet] : [];
+      case "pour": return (it.ref as Pour).outline.length >= 3 ? [(it.ref as Pour).sheet] : [];
+    }
+  };
+  const copperOn = (it: ConnItem, sheet: number): readonly Shape[] => {
+    if (it.cat !== "track") return lattice.shapesOf(it.id, sheet);
+    const t = it.ref as Track;
+    const n = Math.max(1, t.pts.length - 1);
+    const out: Shape[] = [];
+    for (let leg = 0; leg < n; leg++) out.push(...lattice.shapesOf(it.id, sheet, leg));
+    return out;
+  };
+  const unitsOf = (it: ConnItem, sheet: number): Array<{ shapes: readonly Shape[]; bounds: Box }> => {
+    if (it.cat === "pour") return [{ shapes: [], bounds: boxOfPts((it.ref as Pour).outline) }];
+    if (it.cat === "track") {
+      const t = it.ref as Track;
+      const n = Math.max(1, t.pts.length - 1);
+      const out: Array<{ shapes: readonly Shape[]; bounds: Box }> = [];
+      for (let leg = 0; leg < n; leg++) {
+        const shapes = lattice.shapesOf(it.id, sheet, leg);
+        const bounds = boundsOfShapes(shapes);
+        if (bounds) out.push({ shapes, bounds });
+      }
+      return out;
+    }
+    const shapes = lattice.shapesOf(it.id, sheet);
+    const bounds = boundsOfShapes(shapes);
+    return bounds ? [{ shapes, bounds }] : [];
+  };
+
+  for (const it of list) {
+    for (const sheet of sheetsOf(it)) {
+      for (const unit of unitsOf(it, sheet)) {
+        const hits = lattice.hits(sheet, unit.bounds, (ref) => ref.id !== it.id);
+        let lastId = -1;
+        for (const hit of hits) {
+          if (hit.id === lastId) continue;
+          lastId = hit.id;
+          const other = items.get(hit.id);
+          if (!other) continue;
+          if (joined.has(pairKey(it.id, other.id))) continue;
+          if (it.cat === "pour" || other.cat === "pour") {
+            if (it.cat === "pour" && other.cat === "pour") {
+              if (it.id > other.id) continue;
+              if (poursTouch(regionOf(it.ref as Pour), regionOf(other.ref as Pour))) join(it.id, other.id);
+            } else if (it.cat !== "pour") {
+              const region = regionOf(other.ref as Pour);
+              if (unit.shapes.some((s) => shapeTouchesPour(s, region))) join(it.id, other.id);
+            }
+            continue;
+          }
+          if (it.id > other.id) continue;
+          if (anyTouching(unit.shapes, copperOn(other, sheet))) join(it.id, other.id);
+        }
+      }
+    }
+  }
+
+  const uf = new UnionFind();
+  for (const it of list) uf.add(it.id);
+  for (const it of list) for (const nb of neighbours.get(it.id) ?? []) uf.union(it.id, nb);
+  const terminalRoots = new Set<number>();
+  for (const it of list) {
+    if (it.cat === "pad" || (it.cat === "pour" && (it.ref as Pour).origin !== "prior")) {
+      terminalRoots.add(uf.find(it.id));
+    }
+  }
+  for (const adj of neighbours.values()) adj.sort((a, b) => a - b);
+  return { net: netId, items, neighbours, incomplete: Math.max(0, terminalRoots.size - 1) };
+}
+
+/** Fast single-net K-09 incomplete count (exact match with `incompleteCount(connectivity(...), netId)`). */
+export function netIncompleteCount(layout: Layout, lattice: Lattice, netId: number): number {
+  return netConnectivity(layout, lattice, netId).incomplete;
+}

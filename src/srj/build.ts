@@ -383,8 +383,8 @@ function rimFromBounds(srj: SrjLike, frame: ReturnType<typeof makeFrame>): Rim |
 
 /** A through Barrel PadForm from the board's via sizes, or undefined when it names none. */
 function makeViaForm(padForms: PadForm[], frame: ReturnType<typeof makeFrame>, srj: SrjLike, sheets: number[]): number | undefined {
-  const padD = num(srj.minViaPadDiameter);
-  const holeD = num(srj.minViaHoleDiameter);
+  const padD = num(srj.minViaPadDiameter) ?? num(srj.minViaDiameter) ?? num(srj.min_via_pad_diameter);
+  const holeD = num(srj.minViaHoleDiameter) ?? num(srj.min_via_hole_diameter);
   if (padD === undefined || padD <= 0 || sheets.length < 2) return undefined;
   const r = Math.max(1, halfWidthLu(frame, padD));
   const perSheet = new Map<number, ShapeOnSheet[]>();

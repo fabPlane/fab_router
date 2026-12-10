@@ -18,7 +18,7 @@ import { simplifyCollinear, snap45, stairs90 } from "../geom/index.ts";
 import type { Layout } from "../../spec/types/layout.ts";
 import type { Lattice } from "../lattice/index.ts";
 import type { AngleMode } from "../../spec/types/settings.ts";
-import { sweepClear, type IgnoreSet } from "./clear.ts";
+import { sweepClearOk, type IgnoreSet } from "./clear.ts";
 import type { Profile } from "./profile.ts";
 
 export interface LegaliseResult {
@@ -71,11 +71,45 @@ export function shapeVariants(pts: readonly Pt[], mode: AngleMode): Pt[][] {
   return same ? [primary] : [primary, altS];
 }
 
+/** Candidate shapings (1 or 2) for a single leg `a -> b` under `mode`. */
+function legVariants(a: Pt, b: Pt, mode: AngleMode): Pt[][] {
+  if (mode === "any") return [[a, b]];
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (dx === 0 || dy === 0) return [[a, b]];
+  if (mode === "45") {
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    if (adx === ady) return [[a, b]];
+    const m = Math.min(adx, ady);
+    const sx = Math.sign(dx), sy = Math.sign(dy);
+    const c1: Pt = { x: a.x + sx * m, y: a.y + sy * m };
+    const c2: Pt = adx > ady ? { x: b.x - sx * m, y: a.y } : { x: a.x, y: b.y - sy * m };
+    return [[a, c1, b], [a, c2, b]];
+  }
+  return [[a, { x: b.x, y: a.y }, b], [a, { x: a.x, y: b.y }, b]];
+}
+
+/** True when at least one angle-mode shaping of `a -> b` passes `sweepClear` at `profile.width`. */
+export function legShapedClear(
+  layout: Layout, lattice: Lattice, sheet: number, a: Pt, b: Pt, profile: Profile, ignore: IgnoreSet,
+): boolean {
+  for (const pts of legVariants(a, b, profile.angleMode)) {
+    let ok = true;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      if (!sweepClearOk(layout, lattice, sheet, { a: pts[i]!, b: pts[i + 1]! }, profile, ignore, profile.width)) {
+        ok = false; break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
 /**
  * Legalise a single-Sheet centreline: shape it, then check every leg at full width, necking the
- * end legs to `profile.neckWidth` only where the full width is blocked. Returns `ok: false` when
- * any leg is still blocked at the neck width — the caller then leaves the connection incomplete
- * (never inserts a violating leg).
+ * end legs to `profile.neckWidth` only where the full width is blocked. Falls back to per-leg
+ * cornering choice when neither global shaping clears every leg. Returns `ok: false` when any leg
+ * is still blocked at the neck width — the caller then leaves the connection incomplete (never
+ * inserts a violating leg).
  */
 export function legaliseTrail(layout: Layout, lattice: Lattice, sheet: number, centre: readonly Pt[], profile: Profile, ignore: IgnoreSet, allowNeck = true): LegaliseResult {
   const variants = shapeVariants(centre, profile.angleMode);
@@ -83,6 +117,36 @@ export function legaliseTrail(layout: Layout, lattice: Lattice, sheet: number, c
   for (const pts of variants) {
     last = legaliseShaped(layout, lattice, sheet, pts, profile, ignore, allowNeck);
     if (last.ok) return last;
+  }
+  const s = simplifyCollinear(centre);
+  if (s.length >= 3 && profile.angleMode !== "any") {
+    const canNeck = allowNeck && profile.neckWidth > 0 && profile.neckWidth < profile.width;
+    const outPts: Pt[] = [s[0]!];
+    const outWidths: number[] = [];
+    for (let i = 0; i + 1 < s.length; i++) {
+      const a = s[i]!, b = s[i + 1]!;
+      const isEnd = i === 0 || i + 2 === s.length;
+      let matched: { pts: Pt[]; widths: number[] } | undefined;
+      for (const lv of legVariants(a, b, profile.angleMode)) {
+        const ws: number[] = [];
+        let ok = true;
+        for (let k = 0; k + 1 < lv.length; k++) {
+          const seg: Seg = { a: lv[k]!, b: lv[k + 1]! };
+          if (sweepClearOk(layout, lattice, sheet, seg, profile, ignore, profile.width)) {
+            ws.push(profile.width);
+          } else if (canNeck && isEnd && sweepClearOk(layout, lattice, sheet, seg, profile, ignore, profile.neckWidth)) {
+            ws.push(profile.neckWidth);
+          } else {
+            ok = false; break;
+          }
+        }
+        if (ok) { matched = { pts: lv, widths: ws }; break; }
+      }
+      if (!matched) return last;
+      for (let k = 1; k < matched.pts.length; k++) outPts.push(matched.pts[k]!);
+      for (const w of matched.widths) outWidths.push(w);
+    }
+    if (outWidths.length > 0) return { ok: true, pts: outPts, widths: outWidths };
   }
   return last;
 }
@@ -95,9 +159,9 @@ function legaliseShaped(layout: Layout, lattice: Lattice, sheet: number, pts: re
   const canNeck = allowNeck && profile.neckWidth > 0 && profile.neckWidth < profile.width;
   for (let i = 0; i < n; i++) {
     const seg: Seg = { a: pts[i]!, b: pts[i + 1]! };
-    if (sweepClear(layout, lattice, sheet, seg, profile, ignore, profile.width).ok) continue;
+    if (sweepClearOk(layout, lattice, sheet, seg, profile, ignore, profile.width)) continue;
     // Neck only the first and last legs (pad entry / exit).
-    if (canNeck && (i === 0 || i === n - 1) && sweepClear(layout, lattice, sheet, seg, profile, ignore, profile.neckWidth).ok) {
+    if (canNeck && (i === 0 || i === n - 1) && sweepClearOk(layout, lattice, sheet, seg, profile, ignore, profile.neckWidth)) {
       widths[i] = profile.neckWidth;
       continue;
     }

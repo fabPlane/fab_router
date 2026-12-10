@@ -40,23 +40,29 @@ export function crossesEdge(s: Shape, a: Pt, b: Pt): boolean {
   return pointInConvex(pts, a) === "inside" || pointInConvex(pts, b) === "inside";
 }
 
+/** All outer rings of a Rim (`outers` for multi-board panels, else `[outline]`). */
+function rimOuters(rim: Rim): readonly (readonly Pt[])[] {
+  const extra = (rim as Rim & { outers?: readonly (readonly Pt[])[] }).outers;
+  return extra && extra.length > 0 ? extra : [rim.outline];
+}
+
 /**
- * Given that no Rim edge crosses the copper's interior, is every shape inside the outline and
- * outside every cut-out? One core point per rounded convex part decides (the part is on one side
- * of every ring); every core point is tested for a sharp part. Rings with fewer than three
+ * Given that no Rim edge crosses the copper's interior, is every shape inside at least one outer
+ * outline and outside every cut-out? One core point per rounded convex part decides (the part is on
+ * one side of every ring); every core point is tested for a sharp part. Rings with fewer than three
  * vertices constrain nothing.
  */
 export function withinRim(rim: Rim, shapes: readonly Shape[]): boolean {
-  const outline = rim.outline.length >= 3 ? rim.outline : undefined;
+  const outers = rimOuters(rim).filter((r) => r.length >= 3);
   const cutouts = rim.cutouts.filter((c) => c.length >= 3);
-  if (!outline && cutouts.length === 0) return true;
+  if (outers.length === 0 && cutouts.length === 0) return true;
   const parts: ConvexShape[] = [];
   for (const s of shapes) { if (s.kind === "pieces") parts.push(...s.parts); else parts.push(s); }
   for (const part of parts) {
     const core = coreOf(part);
     const probes = core.r > 0 ? core.pts.slice(0, 1) : core.pts;
     for (const p of probes) {
-      if (outline && pointInRing(outline, p) === "outside") return false;
+      if (outers.length > 0 && outers.every((o) => pointInRing(o, p) === "outside")) return false;
       for (const c of cutouts) if (pointInRing(c, p) === "inside") return false;
     }
   }

@@ -95,8 +95,16 @@ export function runRoute(layout: Layout, effective: RouteSettings, hooks?: Route
 
   // Stage sequence (docs/DESIGN.md §7): fanout pre-pass → routing passes → optimiser.
   runFanout(ctx.layout, ctx.lattice, ctx.journal, effective, ctx.ignored);
+  const fullDeadline = ctx.deadline;
+  if (effective.optimizerEnabled && fullDeadline !== undefined && effective.timeBudgetMs !== undefined && effective.timeBudgetMs >= 5000) {
+    // Reserve a small tail slice of long budgets for the post-route optimiser so timed-out boards
+    // still benefit from via elimination and track shortening within `timeBudgetMs`.
+    const reserve = Math.min(3000, Math.floor(effective.timeBudgetMs * 0.12));
+    ctx.deadline = Math.max(startMs + 1000, fullDeadline - reserve);
+  }
   const outcome = runPasses(ctx);
-  if (!outcome.aborted) runOptimise(ctx.layout, ctx.lattice, ctx.journal, effective, ctx.ignored, ctx.deadline);
+  ctx.deadline = fullDeadline;
+  if (!outcome.aborted) runOptimise(ctx.layout, ctx.lattice, ctx.journal, effective, ctx.ignored, fullDeadline);
 
   const incompleteAfter = totalIncomplete(ctx);
   const violationsAfter = checkDrc(layout).counts.violations;

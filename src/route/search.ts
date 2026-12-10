@@ -77,6 +77,8 @@ export interface SearchOptions {
   maxPops: number;
   deadline?: number;
   signal?: AbortSignal;
+  /** Optional Theta*-style goal test near the goal cell (for off-grid endpoints). */
+  reachGoal?(gx: number, gy: number): boolean;
   /** Optional Corridor guidance (M10c). Absent = the M9 search, byte-identical. */
   corridorBias?: CorridorBias;
 }
@@ -297,23 +299,17 @@ export function aStar(space: SearchSpace, o: SearchOptions): SearchResult {
   const height = region.gy1 - region.gy0 + 1;
   const inRegion = (gx: number, gy: number): boolean => gx >= region.gx0 && gx <= region.gx1 && gy >= region.gy0 && gy <= region.gy1;
   const cellIndex = (gx: number, gy: number): number => (gy - region.gy0) * width + (gx - region.gx0);
-  const stateOf = (cell: number, dir: number): number => cell * NDIR + dir;
+  const trackDir = o.bendCost > 0;
+  const ndir = trackDir ? NDIR : 1;
+  const startDir = trackDir ? 8 : 0;
+  const stateOf = (cell: number, dir: number): number => cell * ndir + dir;
 
-  const cellOfState = (state: number): number => Math.floor(state / NDIR);
-  const dirOfState = (state: number): number => state % NDIR;
+  const cellOfState = (state: number): number => (trackDir ? Math.floor(state / ndir) : state);
+  const dirOfState = (state: number): number => (trackDir ? state % ndir : 0);
 
   // Decode a cell index back to grid coords.
   const gxOf = (cell: number): number => region.gx0 + (cell % width);
   const gyOf = (cell: number): number => region.gy0 + Math.floor(cell / width);
-
-  const heuristic = (gx: number, gy: number): number => {
-    const dx = Math.abs(gx - goal.gx), dy = Math.abs(gy - goal.gy);
-    // Octile distance when diagonals exist, Manhattan otherwise; both admissible with minCost.
-    const diag = dirs.length > 4 ? Math.min(dx, dy) : 0;
-    const straight = dirs.length > 4 ? Math.abs(dx - dy) : dx + dy;
-    const cells = diag * Math.SQRT2 + straight;
-    return cells * space.step * o.minCost;
-  };
 
   // Per-direction step cost is a pure function of `d`; cache it once instead of a closure call per
   // neighbour. Per-direction leg length is filled lazily from the first real (from, to) it sees, so
@@ -325,10 +321,31 @@ export function aStar(space: SearchSpace, o: SearchOptions): SearchResult {
   const legLenOf = new Float64Array(nd);
   for (let d = 0; d < nd; d++) legLenOf[d] = -1;
 
+  // Tight admissible directional heuristic (exact when corridorBias is absent).
+  let hUnit = o.minCost, vUnit = o.minCost, dUnit = o.minCost * Math.SQRT2;
+  if (o.corridorBias === undefined && nd >= 4) {
+    hUnit = Math.min(stepCostOf[0]!, stepCostOf[1]!);
+    vUnit = Math.min(stepCostOf[2]!, stepCostOf[3]!);
+    if (nd >= 8) {
+      dUnit = Math.min(
+        hUnit + vUnit,
+        Math.min(stepCostOf[4]!, stepCostOf[5]!, stepCostOf[6]!, stepCostOf[7]!) * Math.SQRT2,
+      );
+    }
+  }
+  const heuristic = (gx: number, gy: number): number => {
+    const dx = Math.abs(gx - goal.gx), dy = Math.abs(gy - goal.gy);
+    if (nd > 4) {
+      const diag = Math.min(dx, dy);
+      return (diag * dUnit + (dx - diag) * hUnit + (dy - diag) * vUnit) * space.step;
+    }
+    return (dx * hUnit + dy * vUnit) * space.step;
+  };
+
   VIS.reset();
   HEAP.clear();
   const startCell = cellIndex(start.gx, start.gy);
-  const startState = stateOf(startCell, 8);
+  const startState = stateOf(startCell, startDir);
   VIS.put(startState, 0, NONE);
   let seq = 0;
   const h0 = heuristic(start.gx, start.gy);
@@ -358,7 +375,9 @@ export function aStar(space: SearchSpace, o: SearchOptions): SearchResult {
     if (pops > o.maxPops) break;
     const cell = cellOfState(nodeState);
     const cgx = gxOf(cell), cgy = gyOf(cell);
-    if (cgx === goal.gx && cgy === goal.gy) {
+    const atGoal = cgx === goal.gx && cgy === goal.gy;
+    const near = o.reachGoal !== undefined && Math.max(Math.abs(cgx - goal.gx), Math.abs(cgy - goal.gy)) <= 8;
+    if (atGoal || (near && o.reachGoal!(cgx, cgy))) {
       const path = reconstruct(nodeState);
       // Collect ripped ids along the winning path (recompute edges; cheap for a short path).
       const rip = collectRip(space, path);
@@ -384,12 +403,12 @@ export function aStar(space: SearchSpace, o: SearchOptions): SearchResult {
       if (ec.blocked) continue;
       let legLen = legLenOf[d]!;
       if (legLen < 0) { legLen = Math.hypot(to.x - from.x, to.y - from.y); legLenOf[d] = legLen; }
-      const bend = inDir !== 8 && inDir !== d ? o.bendCost : 0;
+      const bend = trackDir && inDir !== 8 && inDir !== d ? o.bendCost : 0;
       // Soft Corridor cost bias (M10c): scale only the length term; identical when the bias is absent.
       let lenCost = legLen * stepCostOf[d]!;
       if (bias !== undefined) lenCost *= bias.factor(ngx, ngy);
       const stepG = gCur + lenCost + bend + ec.extra;
-      const nState = stateOf(cellIndex(ngx, ngy), d);
+      const nState = stateOf(cellIndex(ngx, ngy), trackDir ? d : 0);
       if (VIS.leq(nState, stepG)) continue;
       VIS.put(nState, stepG, nodeState);
       const h = heuristic(ngx, ngy);
@@ -461,19 +480,13 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
   const cellIndex = (gx: number, gy: number): number => (gy - region.gy0) * width + (gx - region.gx0);
   const gxOf = (cell: number): number => region.gx0 + (cell % width);
   const gyOf = (cell: number): number => region.gy0 + Math.floor(cell / width);
-  const stateOf = (cell: number, layer: number, dir: number): number => (cell * layers + layer) * NDIR + dir;
-  const cellOfState = (s: number): number => Math.floor(s / (layers * NDIR));
-  const layerOfState = (s: number): number => Math.floor(s / NDIR) % layers;
-  const dirOfState = (s: number): number => s % NDIR;
-
-  const goalSet = new Set(o.goalLayers);
-  const heuristic = (gx: number, gy: number, layer: number): number => {
-    const dx = Math.abs(gx - o.goalCell.gx), dy = Math.abs(gy - o.goalCell.gy);
-    const diag = dirs.length > 4 ? Math.min(dx, dy) : 0;
-    const straight = dirs.length > 4 ? Math.abs(dx - dy) : dx + dy;
-    const cells = diag * Math.SQRT2 + straight;
-    return cells * space.step * o.minCost + (goalSet.has(layer) ? 0 : o.viaFloor);
-  };
+  const trackDir = o.bendCost > 0;
+  const ndir = trackDir ? NDIR : 1;
+  const startDir = trackDir ? 8 : 0;
+  const stateOf = (cell: number, layer: number, dir: number): number => (cell * layers + layer) * ndir + dir;
+  const cellOfState = (s: number): number => Math.floor(s / (layers * ndir));
+  const layerOfState = (s: number): number => (trackDir ? Math.floor(s / ndir) % layers : s % layers);
+  const dirOfState = (s: number): number => (trackDir ? s % ndir : 0);
 
   // Cache the per-(layer, direction) step cost and the per-direction leg length (see `aStar`); both
   // are byte-identical substitutes for the original closure call and `Math.hypot`.
@@ -483,12 +496,40 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
   const legLenOf = new Float64Array(nd);
   for (let d = 0; d < nd; d++) legLenOf[d] = -1;
 
+  const goalSet = new Set(o.goalLayers);
+  let hUnit = o.minCost, vUnit = o.minCost, dUnit = o.minCost * Math.SQRT2;
+  if (o.corridorBias === undefined && nd >= 4) {
+    hUnit = Infinity; vUnit = Infinity; dUnit = Infinity;
+    for (let ly = 0; ly < layers; ly++) {
+      hUnit = Math.min(hUnit, stepCostOf[ly * nd]!, stepCostOf[ly * nd + 1]!);
+      vUnit = Math.min(vUnit, stepCostOf[ly * nd + 2]!, stepCostOf[ly * nd + 3]!);
+      if (nd >= 8) {
+        dUnit = Math.min(
+          dUnit,
+          stepCostOf[ly * nd + 4]!, stepCostOf[ly * nd + 5]!, stepCostOf[ly * nd + 6]!, stepCostOf[ly * nd + 7]!,
+        );
+      }
+    }
+    if (!isFinite(hUnit)) hUnit = o.minCost;
+    if (!isFinite(vUnit)) vUnit = o.minCost;
+    dUnit = nd >= 8 && isFinite(dUnit) ? Math.min(hUnit + vUnit, dUnit * Math.SQRT2) : hUnit + vUnit;
+  }
+  const heuristic = (gx: number, gy: number, layer: number): number => {
+    const dx = Math.abs(gx - o.goalCell.gx), dy = Math.abs(gy - o.goalCell.gy);
+    const viaH = goalSet.has(layer) ? 0 : o.viaFloor;
+    if (nd > 4) {
+      const diag = Math.min(dx, dy);
+      return (diag * dUnit + (dx - diag) * hUnit + (dy - diag) * vUnit) * space.step + viaH;
+    }
+    return (dx * hUnit + dy * vUnit) * space.step + viaH;
+  };
+
   VIS.reset();
   HEAP.clear();
   let seq = 0;
   for (const s of o.starts) {
     if (!inRegion(s.gx, s.gy)) continue;
-    const st = stateOf(cellIndex(s.gx, s.gy), s.layer, 8);
+    const st = stateOf(cellIndex(s.gx, s.gy), s.layer, startDir);
     if (VIS.gOr(st, Infinity) <= 0) continue;
     VIS.put(st, 0, NONE);
     const h = heuristic(s.gx, s.gy, s.layer);
@@ -498,20 +539,34 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
   let pops = 0;
   let aborted = false;
 
-  const reconstruct = (endState: number): LayeredStep[] => {
+  const reconstruct = (endState: number): { path: LayeredStep[]; rip: number[] } => {
     const chain: number[] = [];
     let s = endState;
     for (;;) { chain.push(s); const p = VIS.parentOf(s); if (p === NONE) break; s = p; }
     chain.reverse();
     const out: LayeredStep[] = [];
+    const ripSet = new Set<number>();
     for (let i = 0; i < chain.length; i++) {
       const st = chain[i]!;
       const cell = cellOfState(st), layer = layerOfState(st);
       const prev = i > 0 ? chain[i - 1]! : undefined;
       const via = prev !== undefined && cellOfState(prev) === cell && layerOfState(prev) !== layer;
-      out.push({ layer, pt: space.pointOf(gxOf(cell), gyOf(cell)), via });
+      const gx = gxOf(cell), gy = gyOf(cell);
+      const pt = space.pointOf(gx, gy);
+      out.push({ layer, pt, via });
+      if (prev !== undefined) {
+        const pLayer = layerOfState(prev);
+        if (via) {
+          const vm = space.viaMove(pLayer, layer, gx, gy);
+          if (vm) for (const id of vm.rip) ripSet.add(id);
+        } else if (pLayer === layer) {
+          const pCell = cellOfState(prev);
+          const pPt = space.pointOf(gxOf(pCell), gyOf(pCell));
+          for (const id of space.edgeCost(layer, pPt, pt).rip) ripSet.add(id);
+        }
+      }
     }
-    return out;
+    return { path: out, rip: [...ripSet].sort((x, y) => x - y) };
   };
 
   while (HEAP.size > 0) {
@@ -530,8 +585,7 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
     // Line-of-sight goal test only near the goal (bounded cost).
     const near = Math.max(Math.abs(cgx - o.goalCell.gx), Math.abs(cgy - o.goalCell.gy)) <= 8;
     if (atGoal || (near && goalSet.has(layer) && o.reachGoal?.(layer, cgx, cgy))) {
-      const path = reconstruct(nodeState);
-      const rip = collectLayeredRip(space, path);
+      const { path, rip } = reconstruct(nodeState);
       return { ok: true, path, rip, pops, aborted };
     }
     const gCur = VIS.gOr(nodeState, Infinity);
@@ -553,11 +607,11 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
       if (ec.blocked) continue;
       let legLen = legLenOf[d]!;
       if (legLen < 0) { legLen = Math.hypot(to.x - from.x, to.y - from.y); legLenOf[d] = legLen; }
-      const bend = inDir !== 8 && inDir !== d ? o.bendCost : 0;
+      const bend = trackDir && inDir !== 8 && inDir !== d ? o.bendCost : 0;
       let lenCost = legLen * stepCostOf[layer * nd + d]!;
       if (bias !== undefined) lenCost *= bias.factor(layer, ngx, ngy);
       const stepG = gCur + lenCost + bend + ec.extra;
-      const nState = stateOf(cellIndex(ngx, ngy), layer, d);
+      const nState = stateOf(cellIndex(ngx, ngy), layer, trackDir ? d : 0);
       if (VIS.leq(nState, stepG)) continue;
       VIS.put(nState, stepG, nodeState);
       const h = heuristic(ngx, ngy, layer);
@@ -572,7 +626,7 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
       const vm = space.viaMove(layer, lj, cgx, cgy);
       if (!vm) continue;
       const stepG = gCur + vm.extra;
-      const nState = stateOf(cell, lj, 8);
+      const nState = stateOf(cell, lj, startDir);
       if (VIS.leq(nState, stepG)) continue;
       VIS.put(nState, stepG, nodeState);
       const h = heuristic(cgx, cgy, lj);
@@ -580,15 +634,4 @@ export function aStarLayered(space: LayeredSpace, o: LayeredOptions): LayeredRes
     }
   }
   return { ok: false, path: [], rip: [], pops, aborted };
-}
-
-function collectLayeredRip(space: LayeredSpace, path: readonly LayeredStep[]): number[] {
-  const set = new Set<number>();
-  for (let i = 1; i < path.length; i++) {
-    const a = path[i - 1]!, b = path[i]!;
-    // Barrel moves are only permitted by `viaMove` when they fit against hard obstacles, so they
-    // rip nothing; only same-Sheet Seam crossings carry rip ids.
-    if (!b.via && a.layer === b.layer) for (const id of space.edgeCost(a.layer, a.pt, b.pt).rip) set.add(id);
-  }
-  return [...set].sort((x, y) => x - y);
 }

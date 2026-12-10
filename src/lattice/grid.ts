@@ -65,6 +65,8 @@ export interface Lattice {
   hits(sheet: number, box: Box, filter?: LatticeFilter): LatticeItemRef[];
   /** Items on `sheet` whose 8-DOP intersects `dop8` (a swept 45° leg), ascending (id, leg) order. */
   sweepHits(sheet: number, dop8: Dop8, filter?: LatticeFilter): LatticeItemRef[];
+  /** True if any slot on `sheet` whose 8-DOP (or box when `!sweep`) intersects `q` satisfies `pred`. Short-circuits on first match; zero allocations. */
+  sweepAny(sheet: number, q: Dop8, sweep: boolean, pred: (id: number, leg: number | undefined) => boolean): boolean;
   /** Index one slot. Inserting an existing (ref, sheet) replaces its bounds. */
   insert(ref: LatticeItemRef, sheet: number, bounds: Dop8): void;
   /** Drop one slot; a no-op when absent. */
@@ -290,6 +292,42 @@ export function createLattice(layout: Layout, opts: LatticeOptions = {}): Lattic
     return out;
   }
 
+  function sweepAny(sheet: number, q: Dop8, sweep: boolean, pred: (id: number, leg: number | undefined) => boolean): boolean {
+    const g = sheets.get(sheet);
+    if (!g) return false;
+    gen++;
+    const cx0 = Math.max(cellOf(q.x0), g.cx0), cx1 = Math.min(cellOf(q.x1), g.cx1);
+    const cy0 = Math.max(cellOf(q.y0), g.cy0), cy1 = Math.min(cellOf(q.y1), g.cy1);
+    const qx0 = q.x0, qx1 = q.x1, qy0 = q.y0, qy1 = q.y1;
+    const qs0 = q.s0, qs1 = q.s1, qd0 = q.d0, qd1 = q.d1;
+    if (cx0 <= cx1 && cy0 <= cy1) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        for (let cy = cy0; cy <= cy1; cy++) {
+          const list = g.cells.get(keyOf(cx, cy));
+          if (!list) continue;
+          for (let i = 0; i < list.length; i++) {
+            const s = list[i]!;
+            if (sStamp[s] === gen) continue;
+            sStamp[s] = gen;
+            if (qx0 > sX1[s]! || sX0[s]! > qx1 || qy0 > sY1[s]! || sY0[s]! > qy1) continue;
+            if (sweep && (qs0 > sS1[s]! || sS0[s]! > qs1 || qd0 > sD1[s]! || sD0[s]! > qd1)) continue;
+            const leg = sLeg[s]!;
+            if (pred(sId[s]!, leg === NO_LEG ? undefined : leg)) return true;
+          }
+        }
+      }
+    }
+    const shelf = g.shelf;
+    for (let i = 0; i < shelf.length; i++) {
+      const s = shelf[i]!;
+      if (qx0 > sX1[s]! || sX0[s]! > qx1 || qy0 > sY1[s]! || sY0[s]! > qy1) continue;
+      if (sweep && (qs0 > sS1[s]! || sS0[s]! > qs1 || qd0 > sD1[s]! || sD0[s]! > qd1)) continue;
+      const leg = sLeg[s]!;
+      if (pred(sId[s]!, leg === NO_LEG ? undefined : leg)) return true;
+    }
+    return false;
+  }
+
   // ---- items ----
   function signalSheets(): number[] {
     return layout.stack.filter((s) => s.role === "signal").map((s) => s.id);
@@ -397,11 +435,12 @@ export function createLattice(layout: Layout, opts: LatticeOptions = {}): Lattic
   return {
     hits: (sheet, box, filter) => collect(sheet, { ...box, s0: -Infinity, s1: Infinity, d0: -Infinity, d1: Infinity }, false, filter),
     sweepHits: (sheet, dop8, filter) => collect(sheet, dop8, true, filter),
+    sweepAny,
     insert: (ref, sheet, bounds) => insertRaw(ref.id, ref.leg ?? NO_LEG, sheet, bounds),
     remove: (ref, sheet) => removeRaw(ref.id, ref.leg ?? NO_LEG, sheet),
     insertItem,
     removeItem,
-    itemOf: (id) => { const e = directory.get(id); return e ? { cat: e.cat, item: e.item } : undefined; },
+    itemOf: (id) => directory.get(id),
     shapesOf,
     rebuild,
     stats,
