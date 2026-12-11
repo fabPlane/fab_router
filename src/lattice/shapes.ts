@@ -251,17 +251,22 @@ export function pourBounds(pour: Pour): Dop8 {
   return dop8OfPts(pour.outline);
 }
 
-/** Rim edges: the outline's edges first, then each cut-out's edges, each a zero-width segment. */
+function rimRings(rim: Rim): readonly (readonly Pt[])[] {
+  const extra = (rim as Rim & { outers?: readonly (readonly Pt[])[] }).outers;
+  const outers = extra && extra.length > 0 ? extra : [rim.outline];
+  return [...outers, ...rim.cutouts];
+}
+
+/** Rim edges: every outer outline's edges first, then each cut-out's edges, each a zero-width segment. */
 export function rimLegCount(rim: Rim): number {
-  let n = rim.outline.length >= 2 ? rim.outline.length : 0;
-  for (const c of rim.cutouts) n += c.length >= 2 ? c.length : 0;
+  let n = 0;
+  for (const ring of rimRings(rim)) n += ring.length >= 2 ? ring.length : 0;
   return n;
 }
 
 function rimLegPoints(rim: Rim, leg: number): [Pt, Pt] | undefined {
-  const rings: (readonly Pt[])[] = [rim.outline, ...rim.cutouts];
   let k = leg;
-  for (const ring of rings) {
+  for (const ring of rimRings(rim)) {
     const n = ring.length >= 2 ? ring.length : 0;
     if (k < n) return [ring[k]!, ring[(k + 1) % n]!];
     k -= n;

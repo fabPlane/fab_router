@@ -18,7 +18,7 @@
 import type { Box, Pt } from "../geom/index.ts";
 import type { Layout } from "../../spec/types/layout.ts";
 import type { Lattice } from "../lattice/index.ts";
-import { pointFree, ignoreOf, type IgnoreSet } from "./clear.ts";
+import { pointFreeOk, ignoreOf, type IgnoreSet } from "./clear.ts";
 import type { Profile } from "./profile.ts";
 
 export type PatchState = "unknown" | "free" | "blocked";
@@ -72,7 +72,7 @@ export function createQuilt(layout: Layout, lattice: Lattice, sheet: number, pro
     const key = mortonKey(gx, gy);
     const cached = cache.get(key);
     if (cached !== undefined) return cached;
-    const free = pointFree(layout, lattice, sheet, pointOf(gx, gy), profile, ignore, width).ok;
+    const free = pointFreeOk(layout, lattice, sheet, pointOf(gx, gy), profile, ignore, width);
     const s: PatchState = free ? "free" : "blocked";
     cache.set(key, s);
     return s;

@@ -11,8 +11,9 @@
  */
 import type { Layout, Pt } from "../../spec/types/layout.ts";
 import type { Lattice } from "../lattice/index.ts";
-import { barrelFits, sweepClear, type IgnoreSet } from "./clear.ts";
+import { barrelFits, barrelFitsOk, sweepClear, sweepClearOk, type IgnoreSet } from "./clear.ts";
 import type { BarrelCandidate, Profile } from "./profile.ts";
+import { isRippable } from "./ripup.ts";
 
 /** Does the candidate's span cover both Sheet ids? */
 export function spanCovers(cand: BarrelCandidate, a: number, b: number): boolean {
@@ -38,6 +39,19 @@ export function pickBarrel(profile: Profile, a: number, b: number): BarrelCandid
 
 export interface ViaDrop { at: Pt; candidate: BarrelCandidate; stub: Pt[]; sheet: number }
 
+/** All spanning Barrel candidates for `a`..`b`, exact-span first then wider, preserving rule order. */
+function spanningBarrels(profile: Profile, a: number, b: number): BarrelCandidate[] {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const exact: BarrelCandidate[] = [];
+  const wider: BarrelCandidate[] = [];
+  for (const c of profile.barrelForms) {
+    if (!spanCovers(c, lo, hi)) continue;
+    if (c.fromSheet === lo && c.toSheet === hi) exact.push(c);
+    else wider.push(c);
+  }
+  return [...exact, ...wider];
+}
+
 /**
  * Find a clear place to drop a Barrel joining `sheet` to `otherSheet`, near `target`, reachable
  * from `target` on `sheet` by a clear stub. Tries the target itself, then a ring of offsets at
@@ -48,18 +62,38 @@ export function dropViaNear(
   layout: Layout, lattice: Lattice, sheet: number, otherSheet: number, target: Pt,
   profile: Profile, ignore: IgnoreSet, maxRadius: number,
 ): ViaDrop | undefined {
-  const cand = pickBarrel(profile, sheet, otherSheet);
-  if (!cand) return undefined;
-  const los = (a: Pt, b: Pt): boolean => sweepClear(layout, lattice, sheet, { a, b }, profile, ignore, profile.width).ok;
-  const tryAt = (at: Pt): ViaDrop | undefined => {
-    if (!barrelFits(layout, lattice, at, cand, profile, ignore).ok) return undefined;
-    if (at.x === target.x && at.y === target.y) return { at, candidate: cand, stub: [target], sheet };
-    if (los(target, at)) return { at, candidate: cand, stub: [target, at], sheet };
-    // Straight stub blocked: try the two L-corners.
+  const cands = spanningBarrels(profile, sheet, otherSheet);
+  if (cands.length === 0) return undefined;
+  const los = (a: Pt, b: Pt): boolean => sweepClearOk(layout, lattice, sheet, { a, b }, profile, ignore, profile.width);
+  const stubTo = (at: Pt): Pt[] | undefined => {
+    if (at.x === target.x && at.y === target.y) return [target];
+    if (los(target, at)) return [target, at];
+    const dx = at.x - target.x, dy = at.y - target.y;
+    // Try 45° dogleg corners first when allowed (lets fine-pitch pads exit straight then fan out).
+    if (profile.angleMode !== "90" && dx !== 0 && dy !== 0) {
+      const adx = Math.abs(dx), ady = Math.abs(dy);
+      if (adx !== ady) {
+        const m = Math.min(adx, ady), sx = Math.sign(dx), sy = Math.sign(dy);
+        const d1 = { x: target.x + sx * m, y: target.y + sy * m };
+        if (los(target, d1) && los(d1, at)) return [target, d1, at];
+        const d2 = adx > ady ? { x: at.x - sx * m, y: target.y } : { x: target.x, y: at.y - sy * m };
+        if (los(target, d2) && los(d2, at)) return [target, d2, at];
+      }
+    }
+    // Straight / 45° stub blocked: try the two 90° L-corners.
     const c1 = { x: at.x, y: target.y }, c2 = { x: target.x, y: at.y };
-    if (los(target, c1) && los(c1, at)) return { at, candidate: cand, stub: [target, c1, at], sheet };
-    if (los(target, c2) && los(c2, at)) return { at, candidate: cand, stub: [target, c2, at], sheet };
+    if (los(target, c1) && los(c1, at)) return [target, c1, at];
+    if (los(target, c2) && los(c2, at)) return [target, c2, at];
     return undefined;
+  };
+  const tryAt = (at: Pt): ViaDrop | undefined => {
+    let fitCand: BarrelCandidate | undefined;
+    for (const c of cands) {
+      if (barrelFitsOk(layout, lattice, at, c, profile, ignore)) { fitCand = c; break; }
+    }
+    if (!fitCand) return undefined;
+    const stub = stubTo(at);
+    return stub ? { at, candidate: fitCand, stub, sheet } : undefined;
   };
   const first = tryAt(target);
   if (first) return first;
@@ -72,6 +106,82 @@ export function dropViaNear(
     for (const [dx, dy] of dirs) {
       const at = { x: Math.round(target.x + dx * r), y: Math.round(target.y + dy * r) };
       const hit = tryAt(at);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+export interface SoftViaDrop extends ViaDrop { rip: number[] }
+
+/**
+ * Soft variant of `dropViaNear` for rip-up passes: finds the nearest escape Barrel + straight/L
+ * stub around `target` whose ONLY blockers are rippable `free` other-net items. Bounded to 8
+ * rings × 8 directions so it stays under a couple milliseconds.
+ */
+export function dropViaNearSoft(
+  layout: Layout, lattice: Lattice, sheet: number, otherSheet: number, target: Pt,
+  net: number | null, profile: Profile, ignore: IgnoreSet, maxRadius: number, maxRip = 4,
+): SoftViaDrop | undefined {
+  const cands = spanningBarrels(profile, sheet, otherSheet);
+  if (cands.length === 0) return undefined;
+
+  const checkSegRip = (a: Pt, b: Pt, acc: Set<number>): boolean => {
+    const r = sweepClear(layout, lattice, sheet, { a, b }, profile, ignore, profile.width);
+    if (r.ok) return true;
+    for (const id of r.blocking) {
+      if (!isRippable(layout, lattice, id, net)) return false;
+      acc.add(id);
+      if (acc.size > maxRip) return false;
+    }
+    return true;
+  };
+
+  const tryAt = (at: Pt): SoftViaDrop | undefined => {
+    for (const c of cands) {
+      const br = barrelFits(layout, lattice, at, c, profile, ignore);
+      const rip = new Set<number>();
+      if (!br.ok) {
+        let ok = true;
+        for (const id of br.blocking) {
+          if (!isRippable(layout, lattice, id, net)) { ok = false; break; }
+          rip.add(id);
+          if (rip.size > maxRip) { ok = false; break; }
+        }
+        if (!ok) continue;
+      }
+      if (at.x === target.x && at.y === target.y) {
+        return { at, candidate: c, stub: [target], sheet, rip: [...rip] };
+      }
+      // Try straight stub first, then 45° / L corner.
+      const r1 = new Set(rip);
+      if (checkSegRip(target, at, r1)) return { at, candidate: c, stub: [target, at], sheet, rip: [...r1] };
+      const dx = at.x - target.x, dy = at.y - target.y;
+      if (dx !== 0 && dy !== 0) {
+        const c1 = { x: at.x, y: target.y };
+        const r2 = new Set(rip);
+        if (checkSegRip(target, c1, r2) && checkSegRip(c1, at, r2)) return { at, candidate: c, stub: [target, c1, at], sheet, rip: [...r2] };
+        const c2 = { x: target.x, y: at.y };
+        const r3 = new Set(rip);
+        if (checkSegRip(target, c2, r3) && checkSegRip(c2, at, r3)) return { at, candidate: c, stub: [target, c2, at], sheet, rip: [...r3] };
+      }
+    }
+    return undefined;
+  };
+
+  const first = tryAt(target);
+  if (first) return first;
+  const dirs: Array<[number, number]> = [
+    [1, 0], [0, 1], [-1, 0], [0, -1],
+    [Math.SQRT1_2, Math.SQRT1_2], [-Math.SQRT1_2, Math.SQRT1_2],
+    [-Math.SQRT1_2, -Math.SQRT1_2], [Math.SQRT1_2, -Math.SQRT1_2],
+  ];
+  const base = Math.max(1, Math.round((profile.width + profile.maxSpacing) * 0.75));
+  const maxSteps = Math.min(8, Math.max(1, Math.floor(maxRadius / base)));
+  for (let step = 1; step <= maxSteps; step++) {
+    const r = step * base;
+    for (const [dx, dy] of dirs) {
+      const hit = tryAt({ x: Math.round(target.x + dx * r), y: Math.round(target.y + dy * r) });
       if (hit) return hit;
     }
   }

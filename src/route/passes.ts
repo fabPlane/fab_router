@@ -29,7 +29,7 @@ import type { Connection } from "../../spec/types/results.ts";
 import { barrelSheets, buildLattice, type Lattice } from "../lattice/index.ts";
 import { createJournal, type Journal } from "./journal.ts";
 import { resolveProfile, type Profile } from "./profile.ts";
-import { ignoreOf, pointFree, sweepClear, type IgnoreSet } from "./clear.ts";
+import { barrelFits, barrelFitsOk, ignoreOf, pointFree, sweepClear, sweepClearOk, type IgnoreSet } from "./clear.ts";
 import { createQuilt } from "./quilt.ts";
 import { aStar, aStarLayered, DIRS_4, DIRS_8, type EdgeCost, type LayeredSpace, type SearchSpace, type CorridorBias, type LayeredCorridorBias } from "./search.ts";
 import { buildMesh, type Mesh } from "./mesh.ts";
@@ -37,11 +37,10 @@ import { steinerDecompose } from "./steiner.ts";
 import { negotiate, type NegotiateOptions } from "./negotiate.ts";
 import type { Plan, Segment } from "./plan.ts";
 import { pullPath } from "./pull.ts";
-import { legaliseTrail, trackPieces } from "./legalise.ts";
+import { legaliseTrail, legShapedClear, trackPieces } from "./legalise.ts";
 import { createRipupHistory, isRippable, ripCost, cellHistory, presentFactor, type RipupHistory } from "./ripup.ts";
 import type { Track } from "../../spec/types/layout.ts";
-import { barrelFits } from "./clear.ts";
-import { pickBarrel, dropViaNear } from "./via.ts";
+import { pickBarrel, dropViaNear, dropViaNearSoft } from "./via.ts";
 import { nudgeClear, type RerouteFn } from "./nudge.ts";
 import { shoveClear, type ShoveBudget } from "./shove.ts";
 import { lineProbeRoute, type LineProbeOptions } from "./lineprobe.ts";
@@ -77,6 +76,8 @@ export interface RouteCtx {
   /** Per-connection contention (times a connection failed to route): the local-congestion term of
    *  the difficulty order (Nair 1987), keyed `${net}:${from}:${to}`. */
   contention: Map<string, number>;
+  /** Nets that had at least one item ripped during the current pass (for targeted post-pass heal). */
+  rippedNets: Set<number>;
   /** SPIKE I17: when set, the soft A* edge cost uses the detailed-negotiation form
    *  `base·(1 + present·pw + history·hw)` with this history weight `hw` (escalated per pass); when
    *  undefined the legacy soft cost is used unchanged, so the default path is byte-identical. */
@@ -105,9 +106,8 @@ const MAX_POPS = 30_000;
 // be mutated by a caller; the search and `collectRip` only read it.
 const CLEAR_EDGE: EdgeCost = { blocked: false, extra: 0, rip: Object.freeze([]) as readonly number[] };
 // Fewest incompletes a stalled board must still carry for the difficulty-ordered rescue to be worth
-// its extra passes; below it the negotiated-congestion loop has essentially converged and a rescue
-// would only add cost (protects the fast tier's timing — task I8 deliverable 5).
-const RESCUE_MIN_INCOMPLETE = 12;
+// its extra passes; even 1 stuck net benefits from routing first ahead of its blockers.
+const RESCUE_MIN_INCOMPLETE = 1;
 
 // SPIKE I17 — full detailed negotiated-congestion loop (McMurchie & Ebeling 1995). Default history
 // weight `hw` at pass 0, its per-pass increment (the escalation schedule), and the present-sharing
@@ -129,7 +129,11 @@ function ripAll(ctx: RouteCtx, ids: readonly number[]): void {
     const entry = ctx.lattice.itemOf(id);
     if (entry?.cat === "track") {
       const t = entry.item as Track;
+      if (t.net !== null) ctx.rippedNets.add(t.net);
       for (let i = 1; i < t.pts.length; i++) ctx.ripHistory.bumpSeg(t.sheet, t.pts[i - 1]!, t.pts[i]!);
+    } else if (entry?.cat === "barrel") {
+      const b = entry.item as Barrel;
+      if (b.net !== null) ctx.rippedNets.add(b.net);
     }
     ctx.journal.remove(id);
     ctx.ripHistory.bump(id);
@@ -184,15 +188,53 @@ function nearestVertex(pts: readonly Pt[], to: Pt): Pt {
   return best;
 }
 
-function resolveEndpoints(layout: Layout, fromId: number, toId: number): { from: Endpoint; to: Endpoint } | undefined {
+function resolveEndpoints(layout: Layout, fromId: number, toId: number, conn?: Connectivity): { from: Endpoint; to: Endpoint } | undefined {
   const a = findItem(layout, fromId), b = findItem(layout, toId);
   if (!a || !b) return undefined;
   const ca = centerOf(layout, a), cb = centerOf(layout, b);
-  const aPt = a.kind === "pour" ? nearestVertex((a.item as Pour).outline, cb) : ca;
-  const bPt = b.kind === "pour" ? nearestVertex((b.item as Pour).outline, aPt) : cb;
+  // For an SRJ Prior Pour (which represents a pad obstacle), its outer corner vertex sits closest
+  // to neighbouring fine-pitch pads and is often clearance-blocked, whereas the Pad centre (or Pour
+  // centroid) sits centred with maximal clearance on both sides. Prefer a same-component Pad if the
+  // endpoint is a Prior Pour, otherwise fall back to centroid / nearest vertex.
+  const pickPoint = (e: { kind: "pad" | "barrel" | "pour"; item: Pad | Barrel | Pour }, other: Pt): { pt: Pt; sheets: number[] } => {
+    if (e.kind !== "pour") return { pt: centerOf(layout, e), sheets: sheetsOf(layout, e) };
+    const pour = e.item as Pour;
+    if (pour.origin === "prior") {
+      if (conn && pour.net !== null) {
+        const ci = conn.componentOf.get(pour.id);
+        const comp = ci !== undefined ? conn.nets[pour.net]?.components[ci] : undefined;
+        if (comp) {
+          // Collect all sheets covered by this component's items, and pick the Pad closest to this Pour's centroid.
+          const sheetSet = new Set<number>([pour.sheet]);
+          let bestPad: Pad | undefined, bestD = Infinity;
+          const c = centroid(pour.outline);
+          for (const id of comp) {
+            const it = conn.items.get(id);
+            if (!it) continue;
+            if (it.cat === "pad") {
+              const p = it.ref as Pad;
+              for (const s of p.sheets) sheetSet.add(s);
+              const d = dist2PtPt(p.at, c);
+              if (d < bestD) { bestD = d; bestPad = p; }
+            } else if (it.cat === "pour" && (it.ref as Pour).origin === "prior") {
+              sheetSet.add((it.ref as Pour).sheet);
+            } else if (it.cat === "barrel") {
+              for (const s of barrelSheets(layout, it.ref as Barrel)) sheetSet.add(s);
+            }
+          }
+          if (bestPad) return { pt: bestPad.at, sheets: [...sheetSet].sort((x, y) => x - y) };
+          return { pt: c, sheets: [...sheetSet].sort((x, y) => x - y) };
+        }
+      }
+      return { pt: centroid(pour.outline), sheets: [pour.sheet] };
+    }
+    return { pt: nearestVertex(pour.outline, other), sheets: [pour.sheet] };
+  };
+  const pa = pickPoint(a, cb);
+  const pb = pickPoint(b, pa.pt);
   return {
-    from: { pt: aPt, center: ca, sheets: sheetsOf(layout, a) },
-    to: { pt: bPt, center: cb, sheets: sheetsOf(layout, b) },
+    from: { pt: pa.pt, center: ca, sheets: pa.sheets },
+    to: { pt: pb.pt, center: cb, sheets: pb.sheets },
   };
 }
 
@@ -211,12 +253,24 @@ function sheetCostOf(ctx: RouteCtx, sheetId: number): SheetCost {
   return { along, against, preferDir };
 }
 
+/** All vertices of every outer outline ring of `layout.rim` (handles multi-board panels). */
+function rimAllPts(layout: Layout): Pt[] {
+  const rim = layout.rim;
+  if (!rim) return [];
+  const extra = (rim as typeof rim & { outers?: readonly (readonly Pt[])[] }).outers;
+  const rings = extra && extra.length > 0 ? extra : [rim.outline];
+  const pts: Pt[] = [];
+  for (const r of rings) for (const p of r) pts.push(p);
+  return pts;
+}
+
 /** Default preferred directions (settings.md): first signal Sheet along the board's longer side, then alternate. */
 function defaultPreferDirs(layout: Layout): Map<number, "h" | "v" | null> {
   const out = new Map<number, "h" | "v" | null>();
   let first: "h" | "v" = "h";
-  if (layout.rim && layout.rim.outline.length >= 2) {
-    const b = boxOfPts(layout.rim.outline);
+  const rpts = rimAllPts(layout);
+  if (rpts.length >= 2) {
+    const b = boxOfPts(rpts);
     first = b.x1 - b.x0 >= b.y1 - b.y0 ? "h" : "v";
   }
   let idx = 0;
@@ -242,9 +296,114 @@ function perConnDeadlineOf(ctx: RouteCtx): number | undefined {
     : ctx.deadline;
 }
 
+/** Closest integer point on segment `a -> b` to `q`. */
+function closestOnSeg(a: Pt, b: Pt, q: Pt): Pt {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return a;
+  const t = Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2));
+  return { x: Math.round(a.x + t * dx), y: Math.round(a.y + t * dy) };
+}
+
+interface CompPoint { pt: Pt; sheets: number[]; id: number }
+
+/** Collect Pad, Barrel, and Track anchor points of one net component (deterministic id order). */
+function componentPoints(layout: Layout, conn: Connectivity, comp: readonly number[], refPt: Pt, usable: readonly number[]): CompPoint[] {
+  const out: CompPoint[] = [];
+  const inUsable = (s: number): boolean => usable.includes(s);
+  for (const id of comp) {
+    const it = conn.items.get(id);
+    if (!it) continue;
+    if (it.cat === "pad") {
+      const p = it.ref as Pad;
+      const sh = p.sheets.filter(inUsable);
+      if (sh.length > 0) out.push({ pt: p.at, sheets: sh, id });
+    } else if (it.cat === "barrel") {
+      const b = it.ref as Barrel;
+      const sh = barrelSheets(layout, b).filter(inUsable);
+      if (sh.length > 0) out.push({ pt: b.at, sheets: sh, id });
+    } else if (it.cat === "track") {
+      const t = it.ref as Track;
+      if (!inUsable(t.sheet) || t.pts.length < 2) continue;
+      // Closest projection on this Track to `refPt` — lets a multi-pin net T-junction cleanly.
+      let best = t.pts[0]!, bestD = Infinity;
+      for (let i = 1; i < t.pts.length; i++) {
+        const c = closestOnSeg(t.pts[i - 1]!, t.pts[i]!, refPt);
+        const d = dist2PtPt(c, refPt);
+        if (d < bestD) { bestD = d; best = c; }
+      }
+      out.push({ pt: best, sheets: [t.sheet], id });
+    }
+  }
+  return out;
+}
+
+/**
+ * Find up to `limit` closest distinct copper point pairs between the two components of `conn`
+ * (including already-routed same-net Tracks and Barrels for T-junctions). Empty when both
+ * components are single-item pads.
+ */
+function componentBridgePairs(
+  ctx: RouteCtx, conn: Connection, ends: { from: Endpoint; to: Endpoint }, profile: Profile, limit: number,
+): Array<{ a: CompPoint; b: CompPoint; d2: number }> {
+  const cc = ctx.conn;
+  if (!cc || conn.net === null) return [];
+  const nc = cc.nets[conn.net];
+  if (!nc) return [];
+  const ciA = cc.componentOf.get(conn.from);
+  const ciB = cc.componentOf.get(conn.to);
+  if (ciA === undefined || ciB === undefined || ciA === ciB) return [];
+  const compA = nc.components[ciA]!, compB = nc.components[ciB]!;
+  if (compA.length <= 1 && compB.length <= 1) return [];
+
+  const ptsA = componentPoints(ctx.layout, cc, compA, ends.to.pt, profile.sheets);
+  const ptsB = componentPoints(ctx.layout, cc, compB, ends.from.pt, profile.sheets);
+  if (ptsA.length === 0 || ptsB.length === 0) return [];
+  // Keep only the nearest few anchors per side to bound pair enumeration on huge power nets.
+  ptsA.sort((x, y) => dist2PtPt(x.pt, ends.to.pt) - dist2PtPt(y.pt, ends.to.pt) || x.id - y.id);
+  ptsB.sort((x, y) => dist2PtPt(x.pt, ends.from.pt) - dist2PtPt(y.pt, ends.from.pt) || x.id - y.id);
+  const topA = ptsA.slice(0, 8), topB = ptsB.slice(0, 8);
+  const pairs: Array<{ a: CompPoint; b: CompPoint; d2: number }> = [];
+  for (const a of topA) {
+    for (const b of topB) {
+      if (a.pt.x === ends.from.pt.x && a.pt.y === ends.from.pt.y && b.pt.x === ends.to.pt.x && b.pt.y === ends.to.pt.y) continue;
+      pairs.push({ a, b, d2: dist2PtPt(a.pt, b.pt) });
+    }
+  }
+  pairs.sort((x, y) => x.d2 - y.d2 || x.a.id - y.a.id || x.b.id - y.b.id);
+  return pairs.slice(0, limit);
+}
+
+/** Route a single `(fromPt, toPt)` pair through fast probe + hard A* (single/multi-layer). */
+function routePairHard(
+  ctx: RouteCtx, net: number | null, fromPt: Pt, toPt: Pt,
+  fromUsable: number[], toUsable: number[], viasOk: boolean,
+  profile: Profile, ignore: IgnoreSet, deadline: number | undefined,
+  coarseOnly = false,
+): boolean {
+  const common = fromUsable.filter((s) => toUsable.includes(s)).sort((x, y) => x - y);
+  for (const sheet of common) {
+    if (fastProbe(ctx, net, sheet, fromPt, toPt, profile, ignore)) return true;
+  }
+  if (ctx.settings.maxItems !== undefined) {
+    for (const sheet of common) {
+      if (tryRouteOnSheet(ctx, net, sheet, fromPt, toPt, profile, ignore, deadline, false, undefined, coarseOnly)) return true;
+    }
+    return false;
+  }
+  if (viasOk && fromUsable.length > 0 && toUsable.length > 0 && profile.sheets.length >= 2) {
+    if (tryRouteLayered(ctx, net, fromPt, toPt, fromUsable, toUsable, profile, ignore, deadline, false, undefined, coarseOnly)) return true;
+    return false;
+  }
+  for (const sheet of common) {
+    if (tryRouteOnSheet(ctx, net, sheet, fromPt, toPt, profile, ignore, deadline, false, undefined, coarseOnly)) return true;
+  }
+  return false;
+}
+
 /** Try to complete one connection; returns true when copper was inserted. */
 export function routeConnection(ctx: RouteCtx, conn: Connection): boolean {
-  const ends = resolveEndpoints(ctx.layout, conn.from, conn.to);
+  const ends = resolveEndpoints(ctx.layout, conn.from, conn.to, ctx.conn);
   if (!ends) return false;
   const profile = profileFor(ctx, conn.net);
   const ignore = ignoreOf(conn.net);
@@ -276,26 +435,38 @@ export function routeConnection(ctx: RouteCtx, conn: Connection): boolean {
     if (fastProbe(ctx, conn.net, sheet, ends.from.pt, ends.to.pt, profile, ignore)) return true;
   }
 
-  // 1a) Attach to same-net Prior copper (task I7 gap 1; K-16, spec/formats/srj.md J-34). When one
-  // endpoint's component already carries the net's Prior copper, reaching that copper from the other
-  // endpoint completes the connection — usually a far shorter, clearer route than pad→pad across the
-  // dense board. The bridging Barrels emitted at import (src/srj/build.ts) make each physical via's
-  // Prior copper a single cross-Sheet component, so a bottom-Sheet attach can complete a connection
-  // whose Prior route runs over the top Sheet.
+  // 1a) Attach to same-net Prior copper (task I7 gap 1; K-16, spec/formats/srj.md J-34).
   if (tryAttachPrior(ctx, conn, ends, fromUsable, toUsable, profile, ignore, deadline)) return true;
+
+  // 1b) Multi-pin T-junction shortcut: when an existing same-net Track/Barrel of one component runs
+  // strictly closer to the partner component than the MST pad pair, connect directly to it first.
+  const baseD2 = dist2PtPt(ends.from.pt, ends.to.pt);
+  const bridges = componentBridgePairs(ctx, conn, ends, profile, 3);
+  if (bridges.length > 0 && bridges[0]!.d2 < baseD2 * 0.75) {
+    const b0 = bridges[0]!;
+    if (routePairHard(ctx, conn.net, b0.a.pt, b0.b.pt, b0.a.sheets, b0.b.sheets, viasOk, profile, ignore, deadline)) return true;
+  }
+
+  const canLayered = viasOk && fromUsable.length > 0 && toUsable.length > 0 && profile.sheets.length >= 2;
   const multilayer = (): boolean => {
-    if (!(viasOk && fromUsable.length > 0 && toUsable.length > 0)) return false;
-    if (tryRouteViaPoints(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, false)) return true;
-    // The layered A* finds Barrel jogs naturally and cheaply; the explicit candidate-ring jog is
-    // only a last resort (it is O(candidates²) and expensive on large boards).
+    if (!canLayered) return false;
+    // Layered A* weighs 0-via same-Sheet routes against via-costed layer hops simultaneously,
+    // avoiding unnecessary vias between through-hole pads that share sheets.
     if (tryRouteLayered(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, false)) return true;
-    for (const sheet of common) {
-      if (tryRouteViaJog(ctx, conn.net, ends.from.pt, ends.to.pt, sheet, profile, ignore, deadline, false)) return true;
+    // On-demand fine-pitch SMD escape via off-grid 45° dogleg + via (`dropViaNear`) onto a partner
+    // or inner layer — rescues boxed-in SMD pads without adding upfront fanout vias to easy pins.
+    if (tryEscapeRoute(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, false)) return true;
+    // Off-grid single-via point candidates only when endpoints share no Sheet (e.g. top SMD ↔ bottom SMD).
+    if (common.length === 0 && tryRouteViaPoints(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, false)) return true;
+    if (common.length > 0) {
+      if (tryRouteViaJog(ctx, conn.net, ends.from.pt, ends.to.pt, common[0]!, profile, ignore, deadline, false)) return true;
     }
     return false;
   };
-  const sameSheetAstar = (): boolean => {
+  const sameSheetAstar = (maxSheets = common.length): boolean => {
+    let tried = 0;
     for (const sheet of common) {
+      if (++tried > maxSheets) break;
       if (tryRouteOnSheet(ctx, conn.net, sheet, ends.from.pt, ends.to.pt, profile, ignore, deadline, false)) return true;
     }
     return false;
@@ -303,29 +474,64 @@ export function routeConnection(ctx: RouteCtx, conn: Connection): boolean {
   // Under an item cap the metric is completed connections, and a single-Sheet route costs one
   // Track while a Barrel route costs several items; so prefer single-Sheet routes and leave a
   // cross-Sheet connection for the budget rather than spending it on Barrels. Without a cap,
-  // spread across layers before a long same-Sheet detour.
+  // try layered A* (which weighs 0-via same-sheet vs via-costed layer hops), then fall back to
+  // single-Sheet A* on at most 2 shared Sheets (full pop budget & fine div=4 per sheet).
   if (ctx.settings.maxItems !== undefined) {
     if (sameSheetAstar()) return true;
   } else {
     if (multilayer()) return true;
-    if (sameSheetAstar()) return true;
+    if (sameSheetAstar(canLayered ? 2 : common.length)) return true;
+  }
+  // 2a) Alternate component anchors (hard, coarse-only for speed): if the MST pad pair is boxed in,
+  // try up to 2 other Track/Barrel/Pad anchors cheaply.
+  let triedAlt = 0;
+  for (const br of bridges) {
+    if (br.d2 < baseD2 * 0.75 && br === bridges[0]) continue; // already tried above
+    if (++triedAlt > 2) break;
+    if (routePairHard(ctx, conn.net, br.a.pt, br.b.pt, br.a.sheets, br.b.sheets, viasOk, profile, ignore, deadline, true)) return true;
+    if (deadline !== undefined && now() > deadline) return false;
+    if (abortRequested(ctx)) return false;
   }
   // 3) Shove, then negotiated-congestion rip-up (soft obstacles), then local nudge.
   if (ctx.settings.ripupEnabled && ctx.ripupActive) {
     // Shove rung (§9a): displace the movable free Tracks blocking the direct leg within their slack,
     // each kept whole and DRC-clean, before resorting to ripping and rerouting them from scratch.
-    for (const sheet of common) {
+    for (const sheet of common.slice(0, 2)) {
       if (tryShoveRoute(ctx, conn.net, sheet, ends.from.pt, ends.to.pt, profile, ignore, deadline)) return true;
     }
+    // Prefer layered soft search when vias are allowed: it simultaneously weighs 0-via same-Sheet
+    // rips against a 1-via cross-Sheet route, avoiding massive same-Sheet rip cascades.
+    // Fall back to bounded SMD escape (hard/soft via drop) and single-sheet soft search if layered fails.
+    const layeredSoft = canLayered && ctx.settings.maxItems === undefined;
+    if (layeredSoft) {
+      if (tryRouteLayered(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, true)) return true;
+      if (tryEscapeRoute(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, true)) return true;
+      if (profile.sheets.length > 2 && common.length > 0
+        && tryRouteViaJog(ctx, conn.net, ends.from.pt, ends.to.pt, common[0]!, profile, ignore, deadline, true)) return true;
+    }
+    let softTried = 0;
+    const softSheetCap = layeredSoft ? 2 : common.length;
     for (const sheet of common) {
+      if (++softTried > softSheetCap) break;
       if (tryRouteOnSheet(ctx, conn.net, sheet, ends.from.pt, ends.to.pt, profile, ignore, deadline, true)) return true;
     }
-    for (const sheet of common) {
+    for (const sheet of common.slice(0, 2)) {
       if (tryNudgeRoute(ctx, conn.net, sheet, ends.from.pt, ends.to.pt, profile, ignore, deadline)) return true;
     }
-    if (viasOk && ctx.settings.maxItems === undefined && fromUsable.length > 0 && toUsable.length > 0) {
+    if (common.length === 0 && viasOk && ctx.settings.maxItems === undefined && fromUsable.length > 0 && toUsable.length > 0) {
       if (tryRouteViaPoints(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, true)) return true;
-      if (tryRouteLayered(ctx, conn.net, ends.from.pt, ends.to.pt, fromUsable, toUsable, profile, ignore, deadline, true)) return true;
+    }
+    // Soft fallback on closest component bridge anchor if the primary pair still failed.
+    if (bridges.length > 0 && ctx.settings.maxItems === undefined) {
+      const b0 = bridges[0]!;
+      const bCommon = b0.a.sheets.filter((s) => b0.b.sheets.includes(s)).sort((x, y) => x - y);
+      if (layeredSoft) {
+        if (tryRouteLayered(ctx, conn.net, b0.a.pt, b0.b.pt, b0.a.sheets, b0.b.sheets, profile, ignore, deadline, true, undefined, true)) return true;
+      } else {
+        for (const sheet of bCommon) {
+          if (tryRouteOnSheet(ctx, conn.net, sheet, b0.a.pt, b0.b.pt, profile, ignore, deadline, true, undefined, true)) return true;
+        }
+      }
     }
   }
 
@@ -461,24 +667,41 @@ function routeToPours(
   profile: Profile, ignore: IgnoreSet, deadline: number | undefined,
 ): boolean {
   interface Target { sheet: number; pt: Pt; d: number }
-  const targets: Target[] = [];
+  const sameTargets: Target[] = [];
+  const crossTargets: Target[] = [];
   for (const pour of pours) {
-    if (!srcSheets.includes(pour.sheet)) continue;
     const v = nearestVertex(pour.outline, srcPt);
     const c = centroid(pour.outline);
-    targets.push({ sheet: pour.sheet, pt: v, d: dist2PtPt(v, srcPt) });
-    targets.push({ sheet: pour.sheet, pt: c, d: dist2PtPt(c, srcPt) });
+    const list = srcSheets.includes(pour.sheet) ? sameTargets : crossTargets;
+    list.push({ sheet: pour.sheet, pt: v, d: dist2PtPt(v, srcPt) });
+    list.push({ sheet: pour.sheet, pt: c, d: dist2PtPt(c, srcPt) });
   }
-  if (targets.length === 0) return false;
-  targets.sort((a, b) => a.d - b.d);
-  const soft = ctx.settings.ripupEnabled && ctx.ripupActive;
-  const LIMIT = 12;
-  for (const t of targets.slice(0, LIMIT)) {
+  sameTargets.sort((a, b) => a.d - b.d);
+  // 1) Try fast straight/L probes across the nearest 12 same-Sheet targets (microseconds).
+  for (const t of sameTargets.slice(0, 12)) {
     if (fastProbe(ctx, net, t.sheet, srcPt, t.pt, profile, ignore)) return true;
-    if (tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, false)) return true;
-    if (soft && tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, true)) return true;
+  }
+  // 2) Try bounded A* on the nearest 3 same-Sheet targets.
+  const soft = ctx.settings.ripupEnabled && ctx.ripupActive;
+  for (let i = 0; i < Math.min(3, sameTargets.length); i++) {
+    const t = sameTargets[i]!;
+    const coarse = i > 0;
+    if (tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, false, undefined, coarse)) return true;
+    if (soft && tryRouteOnSheet(ctx, net, t.sheet, srcPt, t.pt, profile, ignore, deadline, true, undefined, coarse)) return true;
     if (deadline !== undefined && now() > deadline) return false;
     if (abortRequested(ctx)) return false;
+  }
+  // 3) Cross-Sheet Prior Pour fallback: when the nearest Prior copper sits on another Sheet, allow
+  //    a bounded layered search (via drop) onto the closest 2 targets.
+  const viasOk = ctx.settings.viasAllowed && profile.barrelForms.length > 0 && ctx.settings.maxItems === undefined;
+  if (viasOk && crossTargets.length > 0 && srcSheets.length > 0) {
+    crossTargets.sort((a, b) => a.d - b.d);
+    for (const t of crossTargets.slice(0, 2)) {
+      if (tryRouteLayered(ctx, net, srcPt, t.pt, srcSheets, [t.sheet], profile, ignore, deadline, false, undefined, true)) return true;
+      if (soft && tryRouteLayered(ctx, net, srcPt, t.pt, srcSheets, [t.sheet], profile, ignore, deadline, true, undefined, true)) return true;
+      if (deadline !== undefined && now() > deadline) return false;
+      if (abortRequested(ctx)) return false;
+    }
   }
   return false;
 }
@@ -555,7 +778,7 @@ function tryPlaneVia(ctx: RouteCtx, net: number | null, sigPt: Pt, sigUsable: nu
     const mark = ctx.journal.mark();
     const cand = drop.candidate;
     const lo = Math.min(cand.fromSheet, planeSheet, sheet), hi = Math.max(cand.toSheet, planeSheet, sheet);
-    if (!barrelFits(ctx.layout, ctx.lattice, drop.at, cand, profile, ignore).ok) continue;
+    if (!barrelFitsOk(ctx.layout, ctx.lattice, drop.at, cand, profile, ignore)) continue;
     ctx.journal.addBarrel({ net, at: drop.at, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
     void lo; void hi;
     if (drop.stub.length >= 2) {
@@ -566,12 +789,28 @@ function tryPlaneVia(ctx: RouteCtx, net: number | null, sigPt: Pt, sigUsable: nu
   return false;
 }
 
+/** Scale dimensionless cost settings (`viaCost`, `startRipupCost`, `bendCost`) to LU-length units. */
+function costScale(ctx: RouteCtx, profile: Profile): number {
+  const pitch = profile.width + profile.maxSpacing;
+  if (pitch > 0) return Math.max(1, Math.round(pitch / 8));
+  return Math.max(1, Math.round(50 * ctx.layout.frame.luPerUm));
+}
+
 function insertTrail(ctx: RouteCtx, net: number | null, sheet: number, centre: readonly Pt[], profile: Profile, ignore: IgnoreSet): boolean {
-  const los = (a: Pt, b: Pt): boolean => sweepClear(ctx.layout, ctx.lattice, sheet, { a, b }, profile, ignore, profile.width).ok;
+  const los = (a: Pt, b: Pt): boolean => sweepClearOk(ctx.layout, ctx.lattice, sheet, { a, b }, profile, ignore, profile.width);
   const pulled = pullPath(centre, los);
   // Neck-down (Q-I4-65): the legaliser necks a blocked end leg to `profile.neckWidth`; this is a
   // no-op unless `neckWidthUm` is set (then `neckWidth < width`).
-  const leg = legaliseTrail(ctx.layout, ctx.lattice, sheet, pulled, profile, ignore, true);
+  let leg = legaliseTrail(ctx.layout, ctx.lattice, sheet, pulled, profile, ignore, true);
+  if (!leg.ok && profile.angleMode !== "any") {
+    // An any-angle pull shortcut can fail after snap45/stairs90 bows outward into a nearby obstacle:
+    // fall back to angle-safe shortcutting, and finally to the raw centreline so a valid A* path is
+    // never discarded by pulling.
+    const angleLos = (a: Pt, b: Pt): boolean => legShapedClear(ctx.layout, ctx.lattice, sheet, a, b, profile, ignore);
+    const safePulled = pullPath(centre, angleLos);
+    leg = legaliseTrail(ctx.layout, ctx.lattice, sheet, safePulled, profile, ignore, true);
+    if (!leg.ok) leg = legaliseTrail(ctx.layout, ctx.lattice, sheet, centre, profile, ignore, true);
+  }
   if (!leg.ok) return false;
   const pieces = trackPieces(leg.pts, leg.widths);
   if (pieces.length === 0) return false;
@@ -595,7 +834,7 @@ function fastProbe(ctx: RouteCtx, net: number | null, sheet: number, from: Pt, t
   return false;
 }
 
-function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from: Pt, to: Pt, profile: Profile, ignore: IgnoreSet, deadline: number | undefined, soft: boolean, corridor?: CorridorGuide): boolean {
+function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from: Pt, to: Pt, profile: Profile, ignore: IgnoreSet, deadline: number | undefined, soft: boolean, corridor?: CorridorGuide, coarseOnly = false): boolean {
   if (!soft && fastProbe(ctx, net, sheet, from, to, profile, ignore)) return true;
 
   // A* over a lazily built Quilt, coarse first then a finer grid to weave through tighter gaps.
@@ -603,17 +842,25 @@ function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from:
   const dirs = profile.angleMode === "90" ? DIRS_4 : DIRS_8;
   const stepCost = (d: number): number => {
     const [dx, dy] = dirs[d]!;
-    if (dx !== 0 && dy !== 0) return Math.max(cost.along, cost.against);
+    if (dx !== 0 && dy !== 0) return cost.preferDir === null ? cost.along : (cost.along + cost.against) * 0.5;
     if (dy === 0) return cost.preferDir === "h" ? cost.along : cost.preferDir === "v" ? cost.against : cost.along;
     return cost.preferDir === "v" ? cost.along : cost.preferDir === "h" ? cost.against : cost.along;
   };
   const minCost = Math.min(cost.along, cost.against);
-  const startRipup = ctx.settings.startRipupCost;
+  const scale = costScale(ctx, profile);
+  const startRipup = ctx.settings.startRipupCost * scale;
+  const bendCost = ctx.settings.bendCost * scale;
+  let hardCheckEdges = false;
   const edgeCost = (a: Pt, b: Pt): EdgeCost => {
-    // Hard mode: the Quilt's node-free gate is enough to *propose* a path; the exact clearance is
-    // re-checked by pull + legalise before anything is inserted (docs/DESIGN.md §6, "the Quilt only
-    // proposes"). Skipping the per-edge predicate here is the dominant speed-up on large boards.
-    if (!soft) return CLEAR_EDGE;
+    // Hard mode: the Quilt's node-free gate is enough to *propose* a path; if that path fails
+    // legalisation because a coarse step jumped a thin obstacle, retry this grid with exact edge
+    // checks (`hardCheckEdges = true`).
+    if (!soft) {
+      if (!hardCheckEdges) return CLEAR_EDGE;
+      return sweepClearOk(ctx.layout, ctx.lattice, sheet, { a, b }, profile, ignore, profile.width)
+        ? CLEAR_EDGE
+        : { blocked: true, extra: 0, rip: [] };
+    }
     const r = sweepClear(ctx.layout, ctx.lattice, sheet, { a, b }, profile, ignore, profile.width);
     // SPIKE I17 detailed-negotiation cost (McMurchie & Ebeling 1995), gated on `negHistoryWeight`:
     // every soft edge is priced `startRipup·(present·pw + history·hw)` — the PathFinder resource
@@ -649,9 +896,10 @@ function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from:
   };
 
   const base = gridStep(ctx, profile, from, to);
-  for (const div of divsFor(base, from, to)) {
+  const divs = coarseOnly ? [1] : soft ? divsFor(base, from, to).filter((d) => d <= 2) : divsFor(base, from, to);
+  for (const div of divs) {
     const step = Math.max(1, Math.floor(base / div));
-    const region = gridRegion(ctx, from, to, step);
+    const region = gridRegion(ctx, from, to, step, div > 1 && !soft);
     if (!region) continue;
     const cells = (region.gx1 - region.gx0 + 1) * (region.gy1 - region.gy0 + 1);
     const quilt = createQuilt(ctx.layout, ctx.lattice, sheet, profile, from, region.step, { ignore });
@@ -672,37 +920,47 @@ function tryRouteOnSheet(ctx: RouteCtx, net: number | null, sheet: number, from:
       : (gx: number, gy: number): boolean => quilt.isFree(gx, gy);
     const space: SearchSpace = { step: region.step, pointOf: quilt.pointOf, nodeFree, edgeCost };
     const corridorBias = corridor ? corridorBiasForSheet(corridor, sheet, quilt.pointOf) : undefined;
-    const res = aStar(space, {
-      start: { gx: 0, gy: 0 },
-      goal: quilt.cellOf(to),
-      region,
-      dirs,
-      stepCost,
-      minCost,
-      bendCost: ctx.settings.bendCost,
-      maxPops: Math.min(MAX_POPS, Math.max(4000, cells)),
-      ...(deadline !== undefined ? { deadline } : {}),
-      ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
-      ...(corridorBias ? { corridorBias } : {}),
-    });
-    if (!res.ok) {
-      if (deadline !== undefined && now() > deadline) return false;
-      if (abortRequested(ctx)) return false;
-      continue;
+    const reachGoal = (gx: number, gy: number): boolean =>
+      sweepClearOk(ctx.layout, ctx.lattice, sheet, { a: quilt.pointOf(gx, gy), b: to }, profile, ignore, profile.width);
+    const attempts = soft ? [false] : [false, true];
+    for (const checkEdges of attempts) {
+      hardCheckEdges = checkEdges;
+      const res = aStar(space, {
+        start: { gx: 0, gy: 0 },
+        goal: quilt.cellOf(to),
+        region,
+        dirs,
+        stepCost,
+        minCost,
+        bendCost,
+        reachGoal,
+        hWeight: soft ? 1.25 : 1.04,
+        maxPops: Math.min(coarseOnly ? 6_000 : soft ? 12_000 : MAX_POPS, Math.max(4000, cells)),
+        ...(deadline !== undefined ? { deadline } : {}),
+        ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
+        ...(corridorBias ? { corridorBias } : {}),
+      });
+      if (!res.ok) {
+        if (deadline !== undefined && now() > deadline) return false;
+        if (abortRequested(ctx)) return false;
+        break; // node-only search couldn't reach goal; edge-checked search is strictly more constrained
+      }
+      const centre = [...res.path, to];
+      if (soft && res.rip.length > 0) {
+        const budget = perConnRipBudget(ctx);
+        if (res.rip.length > budget) break;
+        // Prefer shoving the movable blockers aside (kept whole) over ripping and rerouting them (§9a).
+        if (tryShoveTrail(ctx, net, sheet, centre, profile, ignore)) return true;
+        const mark = ctx.journal.mark();
+        ripAll(ctx, res.rip);
+        if (insertTrail(ctx, net, sheet, centre, profile, ignore)) { ctx.ripped += res.rip.length; return true; }
+        ctx.journal.rewind(mark); // restores the ripped items
+        break;
+      }
+      if (insertTrail(ctx, net, sheet, centre, profile, ignore)) return true;
+      // Node-only A* found a path that failed exact legalisation (step jumped a thin obstacle):
+      // retry once with exact edge checks.
     }
-    const centre = [...res.path, to];
-    if (soft && res.rip.length > 0) {
-      const budget = perConnRipBudget(ctx);
-      if (res.rip.length > budget) continue;
-      // Prefer shoving the movable blockers aside (kept whole) over ripping and rerouting them (§9a).
-      if (tryShoveTrail(ctx, net, sheet, centre, profile, ignore)) return true;
-      const mark = ctx.journal.mark();
-      ripAll(ctx, res.rip);
-      if (insertTrail(ctx, net, sheet, centre, profile, ignore)) { ctx.ripped += res.rip.length; return true; }
-      ctx.journal.rewind(mark); // restores the ripped items
-      continue;
-    }
-    if (insertTrail(ctx, net, sheet, centre, profile, ignore)) return true;
   }
   return false;
 }
@@ -726,23 +984,125 @@ function tryRouteViaPoints(
 ): boolean {
   const luPerUm = ctx.layout.frame.luPerUm;
   const pitch = Math.max(1, Math.round((profile.width + profile.maxSpacing) * 1.5) || Math.round(200 * luPerUm));
-  const cands = viaPointCandidates(from, to, pitch);
+  const cands = viaPointCandidates(from, to, pitch).slice(0, 3);
+  let pairsTried = 0;
   for (const sa of fromUsable) {
     for (const sb of toUsable) {
       if (sa === sb) continue;
+      if (++pairsTried > 4) return false;
       const cand = pickBarrel(profile, sa, sb);
       if (!cand) continue;
       for (const at of cands) {
-        if (!barrelFits(ctx.layout, ctx.lattice, at, cand, profile, ignore).ok) continue;
+        if (!barrelFitsOk(ctx.layout, ctx.lattice, at, cand, profile, ignore)) continue;
         const mark = ctx.journal.mark();
         ctx.journal.addBarrel({ net, at, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
-        const leg1 = tryRouteOnSheet(ctx, net, sa, from, at, profile, ignore, deadline, soft);
-        const leg2 = leg1 && tryRouteOnSheet(ctx, net, sb, at, to, profile, ignore, deadline, soft);
+        const leg1 = tryRouteOnSheet(ctx, net, sa, from, at, profile, ignore, deadline, soft, undefined, true);
+        const leg2 = leg1 && tryRouteOnSheet(ctx, net, sb, at, to, profile, ignore, deadline, soft, undefined, true);
         if (leg1 && leg2) return true;
         ctx.journal.rewind(mark);
         if (deadline !== undefined && now() > deadline) return false;
         if (abortRequested(ctx)) return false;
       }
+    }
+  }
+  return false;
+}
+
+/** Order candidate alternate Sheets preferring inner layers on 4+ layer boards (less pad congestion). */
+function preferredTransitSheets(allSheets: readonly number[], exclude: number): number[] {
+  if (allSheets.length <= 2) return allSheets.filter((s) => s !== exclude);
+  const first = allSheets[0]!, last = allSheets[allSheets.length - 1]!;
+  const inner: number[] = [];
+  const outer: number[] = [];
+  for (const s of allSheets) {
+    if (s === exclude) continue;
+    if (s !== first && s !== last) inner.push(s);
+    else outer.push(s);
+  }
+  return [...inner, ...outer];
+}
+
+/**
+ * On-demand fine-pitch SMD escape via `dropViaNear`: when an SMD endpoint is boxed in by dense
+ * neighbouring pads so grid-aligned A* cannot leave it, drop an off-grid 45° dogleg + Barrel onto
+ * a Sheet the partner already reaches (or an inner transit Sheet), then route from the Barrel.
+ */
+function tryEscapeRoute(
+  ctx: RouteCtx, net: number | null, from: Pt, to: Pt,
+  fromUsable: number[], toUsable: number[], profile: Profile, ignore: IgnoreSet,
+  deadline: number | undefined, soft: boolean,
+): boolean {
+  const luPerUm = ctx.layout.frame.luPerUm;
+  const pitch = Math.max(1, Math.round((profile.width + profile.maxSpacing) * 1.5) || Math.round(200 * luPerUm));
+  const escRadius = Math.max(pitch * 4, Math.round(2000 * luPerUm));
+
+  // Helper: escape `smdPt` off `smdSheet` to a `targetSheet` where `otherPt` lives.
+  // Reuses a single `dropViaNear` (or `dropViaNearSoft` in soft mode) across spanned target sheets.
+  const escapeOneEnd = (smdPt: Pt, smdSheet: number, otherPt: Pt, otherUsable: number[]): boolean => {
+    const directTargets = preferredTransitSheets(otherUsable, smdSheet).slice(0, 2);
+    if (directTargets.length === 0) return false;
+    const hardDrop = dropViaNear(ctx.layout, ctx.lattice, smdSheet, directTargets[0]!, smdPt, profile, ignore, escRadius);
+    const softDrop = !hardDrop && soft
+      ? dropViaNearSoft(ctx.layout, ctx.lattice, smdSheet, directTargets[0]!, smdPt, net, profile, ignore, escRadius)
+      : undefined;
+    const drop = hardDrop ?? softDrop;
+    if (!drop) return false;
+    const ripIds = softDrop ? softDrop.rip : [];
+    for (const targetSheet of directTargets) {
+      if (targetSheet < drop.candidate.fromSheet || targetSheet > drop.candidate.toSheet) continue;
+      const mark = ctx.journal.mark();
+      if (ripIds.length > 0) ripAll(ctx, ripIds);
+      ctx.journal.addBarrel({ net, at: drop.at, form: drop.candidate.form, fromSheet: drop.candidate.fromSheet, toSheet: drop.candidate.toSheet, kind: drop.candidate.kind, hold: "free" });
+      const stubOk = drop.stub.length < 2 || insertTrail(ctx, net, smdSheet, drop.stub, profile, ignore);
+      if (stubOk && (fastProbe(ctx, net, targetSheet, drop.at, otherPt, profile, ignore)
+        || tryRouteOnSheet(ctx, net, targetSheet, drop.at, otherPt, profile, ignore, deadline, soft, undefined, true))) {
+        ctx.ripped += ripIds.length;
+        return true;
+      }
+      ctx.journal.rewind(mark);
+      if (deadline !== undefined && now() > deadline) return false;
+      if (abortRequested(ctx)) return false;
+    }
+    return false;
+  };
+
+  // Single-sheet SMD ↔ multi-sheet through-hole (or opposite-side SMD ↔ SMD): 1 escape via suffices!
+  if (toUsable.length === 1 && (fromUsable.length > 1 || fromUsable[0] !== toUsable[0])) {
+    if (escapeOneEnd(to, toUsable[0]!, from, fromUsable)) return true;
+  }
+  if (fromUsable.length === 1 && (toUsable.length > 1 || fromUsable[0] !== toUsable[0])) {
+    if (escapeOneEnd(from, fromUsable[0]!, to, toUsable)) return true;
+  }
+  // Opposite-side SMD ↔ SMD (e.g. F.Cu ↔ B.Cu on a 6-layer board) where direct 1-via failed:
+  // escape BOTH SMD pads onto a clear inner transit layer.
+  if (fromUsable.length === 1 && toUsable.length === 1 && fromUsable[0] !== toUsable[0] && profile.sheets.length > 2) {
+    const sf = fromUsable[0]!, st = toUsable[0]!;
+    const mids = preferredTransitSheets(profile.sheets, sf).filter((m) => m !== st).slice(0, 2);
+    if (mids.length === 0) return false;
+    const hF = dropViaNear(ctx.layout, ctx.lattice, sf, mids[0]!, from, profile, ignore, escRadius);
+    const sF = !hF && soft ? dropViaNearSoft(ctx.layout, ctx.lattice, sf, mids[0]!, from, net, profile, ignore, escRadius) : undefined;
+    const dF = hF ?? sF;
+    if (!dF) return false;
+    const hT = dropViaNear(ctx.layout, ctx.lattice, st, mids[0]!, to, profile, ignore, escRadius);
+    const sT = !hT && soft ? dropViaNearSoft(ctx.layout, ctx.lattice, st, mids[0]!, to, net, profile, ignore, escRadius) : undefined;
+    const dT = hT ?? sT;
+    if (!dT) return false;
+    const ripIds = [...new Set([...(sF ? sF.rip : []), ...(sT ? sT.rip : [])])];
+    for (const mid of mids) {
+      if (mid < dF.candidate.fromSheet || mid > dF.candidate.toSheet) continue;
+      if (mid < dT.candidate.fromSheet || mid > dT.candidate.toSheet) continue;
+      const mark = ctx.journal.mark();
+      if (ripIds.length > 0) ripAll(ctx, ripIds);
+      ctx.journal.addBarrel({ net, at: dF.at, form: dF.candidate.form, fromSheet: dF.candidate.fromSheet, toSheet: dF.candidate.toSheet, kind: dF.candidate.kind, hold: "free" });
+      ctx.journal.addBarrel({ net, at: dT.at, form: dT.candidate.form, fromSheet: dT.candidate.fromSheet, toSheet: dT.candidate.toSheet, kind: dT.candidate.kind, hold: "free" });
+      const okF = dF.stub.length < 2 || insertTrail(ctx, net, sf, dF.stub, profile, ignore);
+      const okT = okF && (dT.stub.length < 2 || insertTrail(ctx, net, st, dT.stub, profile, ignore));
+      const okM = okT && (fastProbe(ctx, net, mid, dF.at, dT.at, profile, ignore)
+        || tryRouteOnSheet(ctx, net, mid, dF.at, dT.at, profile, ignore, deadline, soft, undefined, true));
+      if (okM) { ctx.ripped += ripIds.length; return true; }
+      ctx.journal.rewind(mark);
+      if (deadline !== undefined && now() > deadline) return false;
+      if (abortRequested(ctx)) return false;
     }
   }
   return false;
@@ -759,44 +1119,37 @@ function tryRouteViaJog(
 ): boolean {
   const luPerUm = ctx.layout.frame.luPerUm;
   const pitch = Math.max(1, Math.round((profile.width + profile.maxSpacing) * 1.5) || Math.round(200 * luPerUm));
-  const nearFrom = endpointVias(from, to, pitch);
-  const nearTo = endpointVias(to, from, pitch);
-  for (const other of profile.sheets) {
-    if (other === sheet) continue;
-    const cand = pickBarrel(profile, sheet, other);
-    if (!cand) continue;
-    for (const v1 of nearFrom) {
-      if (!barrelFits(ctx.layout, ctx.lattice, v1, cand, profile, ignore).ok) continue;
-      for (const v2 of nearTo) {
-        if (v1.x === v2.x && v1.y === v2.y) continue;
-        if (!barrelFits(ctx.layout, ctx.lattice, v2, cand, profile, ignore).ok) continue;
-        const mark = ctx.journal.mark();
-        ctx.journal.addBarrel({ net, at: v1, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
-        ctx.journal.addBarrel({ net, at: v2, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
-        const ok = tryRouteOnSheet(ctx, net, sheet, from, v1, profile, ignore, deadline, soft)
-          && tryRouteOnSheet(ctx, net, other, v1, v2, profile, ignore, deadline, soft)
-          && tryRouteOnSheet(ctx, net, sheet, v2, to, profile, ignore, deadline, soft);
-        if (ok) return true;
-        ctx.journal.rewind(mark);
-        if (deadline !== undefined && now() > deadline) return false;
-        if (abortRequested(ctx)) return false;
-      }
-    }
+  const escRadius = Math.max(pitch * 4, Math.round(2000 * luPerUm));
+  const others = preferredTransitSheets(profile.sheets, sheet).slice(0, 2);
+  if (others.length === 0) return false;
+  const hF = dropViaNear(ctx.layout, ctx.lattice, sheet, others[0]!, from, profile, ignore, escRadius);
+  const sF = !hF && soft ? dropViaNearSoft(ctx.layout, ctx.lattice, sheet, others[0]!, from, net, profile, ignore, escRadius) : undefined;
+  const dropF = hF ?? sF;
+  if (!dropF) return false;
+  const hT = dropViaNear(ctx.layout, ctx.lattice, sheet, others[0]!, to, profile, ignore, escRadius);
+  const sT = !hT && soft ? dropViaNearSoft(ctx.layout, ctx.lattice, sheet, others[0]!, to, net, profile, ignore, escRadius) : undefined;
+  const dropT = hT ?? sT;
+  if (!dropT) return false;
+  const v1 = dropF.at, v2 = dropT.at;
+  if (v1.x === v2.x && v1.y === v2.y) return false;
+  const ripIds = [...new Set([...(sF ? sF.rip : []), ...(sT ? sT.rip : [])])];
+  for (const other of others) {
+    if (other < dropF.candidate.fromSheet || other > dropF.candidate.toSheet) continue;
+    if (other < dropT.candidate.fromSheet || other > dropT.candidate.toSheet) continue;
+    const mark = ctx.journal.mark();
+    if (ripIds.length > 0) ripAll(ctx, ripIds);
+    ctx.journal.addBarrel({ net, at: v1, form: dropF.candidate.form, fromSheet: dropF.candidate.fromSheet, toSheet: dropF.candidate.toSheet, kind: dropF.candidate.kind, hold: "free" });
+    ctx.journal.addBarrel({ net, at: v2, form: dropT.candidate.form, fromSheet: dropT.candidate.fromSheet, toSheet: dropT.candidate.toSheet, kind: dropT.candidate.kind, hold: "free" });
+    const leg1 = (dropF.stub.length < 2 || insertTrail(ctx, net, sheet, dropF.stub, profile, ignore));
+    const leg3 = leg1 && (dropT.stub.length < 2 || insertTrail(ctx, net, sheet, dropT.stub, profile, ignore));
+    const leg2 = leg3 && (fastProbe(ctx, net, other, v1, v2, profile, ignore)
+      || tryRouteOnSheet(ctx, net, other, v1, v2, profile, ignore, deadline, soft, undefined, true));
+    if (leg2) { ctx.ripped += ripIds.length; return true; }
+    ctx.journal.rewind(mark);
+    if (deadline !== undefined && now() > deadline) return false;
+    if (abortRequested(ctx)) return false;
   }
   return false;
-}
-
-/** A few Barrel points just outside `at`, stepped toward `toward` and to its sides. */
-function endpointVias(at: Pt, toward: Pt, pitch: number): Pt[] {
-  const dx = toward.x - at.x, dy = toward.y - at.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const ux = dx / len, uy = dy / len;
-  const out: Pt[] = [];
-  for (const k of [1, 2, 3]) out.push({ x: Math.round(at.x + ux * pitch * k), y: Math.round(at.y + uy * pitch * k) });
-  // Perpendicular escapes at one pitch out then toward.
-  out.push({ x: Math.round(at.x - uy * pitch + ux * pitch), y: Math.round(at.y + ux * pitch + uy * pitch) });
-  out.push({ x: Math.round(at.x + uy * pitch + ux * pitch), y: Math.round(at.y - ux * pitch + uy * pitch) });
-  return out;
 }
 
 /** Candidate via points between two endpoints: near each end and the midpoint (kept small for speed). */
@@ -823,7 +1176,7 @@ interface LayerCost { along: number; against: number; preferDir: "h" | "v" | nul
 function tryRouteLayered(
   ctx: RouteCtx, net: number | null, from: Pt, to: Pt,
   fromUsable: number[], toUsable: number[], profile: Profile, ignore: IgnoreSet,
-  deadline: number | undefined, soft: boolean, corridor?: CorridorGuide,
+  deadline: number | undefined, soft: boolean, corridor?: CorridorGuide, coarseOnly = false,
 ): boolean {
   const usable = profile.sheets.slice(); // ascending
   if (usable.length < 2 && fromUsable.length && toUsable.length && fromUsable[0] === toUsable[0]) return false;
@@ -834,15 +1187,19 @@ function tryRouteLayered(
   if (startLayers.length === 0 || goalLayers.length === 0) return false;
 
   const costs: LayerCost[] = usable.map((s) => sheetCostOf(ctx, s));
-  const startRipup = ctx.settings.startRipupCost;
-  const viaCost = profile.planeNet ? ctx.settings.planeViaCost : ctx.settings.viaCost;
+  const scale = costScale(ctx, profile);
+  const viaScale = soft ? scale : scale * 1.4;
+  const viaCost = (profile.planeNet ? ctx.settings.planeViaCost : ctx.settings.viaCost) * viaScale;
+  const startRipup = ctx.settings.startRipupCost * scale;
+  const bendCost = ctx.settings.bendCost * scale;
   // Candidate Barrel per layer pair (undefined when none spans the two Sheets).
   const candMatrix: Array<Array<BarrelCandidate | undefined>> = usable.map((_, i) => usable.map((_2, j) => (i === j ? undefined : pickBarrel(profile, usable[i]!, usable[j]!))));
 
   const base = gridStep(ctx, profile, from, to);
-  for (const div of divsFor(base, from, to)) {
+  const divs = coarseOnly ? [1] : (soft || usable.length > 2) ? divsFor(base, from, to).filter((d) => d <= 2) : divsFor(base, from, to);
+  for (const div of divs) {
     const step = Math.max(1, Math.floor(base / div));
-    const region = gridRegion(ctx, from, to, step);
+    const region = gridRegion(ctx, from, to, step, div > 1 && !soft);
     if (!region) continue;
     const st = region.step;
     const origin = from;
@@ -854,7 +1211,7 @@ function tryRouteLayered(
     const stepCost = (layer: number, d: number): number => {
       const c = costs[layer]!;
       const [dx, dy] = dirs[d]!;
-      if (dx !== 0 && dy !== 0) return Math.max(c.along, c.against);
+      if (dx !== 0 && dy !== 0) return c.preferDir === null ? c.along : (c.along + c.against) * 0.5;
       if (dy === 0) return c.preferDir === "h" ? c.along : c.preferDir === "v" ? c.against : c.along;
       return c.preferDir === "v" ? c.along : c.preferDir === "h" ? c.against : c.along;
     };
@@ -862,8 +1219,14 @@ function tryRouteLayered(
     for (const c of costs) minCost = Math.min(minCost, c.along, c.against);
     if (!isFinite(minCost)) minCost = 1;
 
+    let hardCheckEdges = false;
     const edgeCost = (layer: number, a: Pt, b: Pt): EdgeCost => {
-      if (!soft) return CLEAR_EDGE;
+      if (!soft) {
+        if (!hardCheckEdges) return CLEAR_EDGE;
+        return sweepClearOk(ctx.layout, ctx.lattice, usable[layer]!, { a, b }, profile, ignore, profile.width)
+          ? CLEAR_EDGE
+          : { blocked: true, extra: 0, rip: [] };
+      }
       const r = sweepClear(ctx.layout, ctx.lattice, usable[layer]!, { a, b }, profile, ignore, profile.width);
       if (r.ok) return CLEAR_EDGE;
       let extra = 0;
@@ -876,25 +1239,60 @@ function tryRouteLayered(
       extra *= presentFactor(ctx.settings.presentCongestionCost, ctx.ripHistory, usable[layer]!, mid);
       return { blocked: false, extra, rip: r.blocking };
     };
-    const fitCache = new Map<number, boolean>();
+    // Cache barrelFits by (gx, gy, form, kind) — on 6-layer boards all 30 layer pairs share one
+    // through-via PadForm, avoiding 30x duplicate clearance checks per cell. In soft mode, allow
+    // dropping a via that only conflicts with rippable free other-net copper.
+    const fitCache = new Map<number, { extra: number; rip: readonly number[] } | null>();
     const viaMove = (li: number, lj: number, gx: number, gy: number): { extra: number; rip: readonly number[] } | null => {
       const cand = candMatrix[li]![lj];
       if (!cand) return null;
-      const key = (gx * 8192 + gy) * (usable.length * usable.length) + (li * usable.length + lj);
-      let ok = fitCache.get(key);
-      if (ok === undefined) { ok = barrelFits(ctx.layout, ctx.lattice, pointOf(gx, gy), cand, profile, ignore).ok; fitCache.set(key, ok); }
-      if (!ok) return null;
-      return { extra: viaCost, rip: [] };
+      const key = ((gx + 0x40000) * 0x80000 + (gy + 0x40000)) * 256 + ((cand.form & 0x7f) * 2 + (cand.attach ? 1 : 0));
+      let cached = fitCache.get(key);
+      if (cached === undefined) {
+        const pt = pointOf(gx, gy);
+        if (!soft) {
+          cached = barrelFitsOk(ctx.layout, ctx.lattice, pt, cand, profile, ignore) ? { extra: viaCost, rip: [] } : null;
+        } else {
+          const r = barrelFits(ctx.layout, ctx.lattice, pt, cand, profile, ignore);
+          if (r.ok) {
+            cached = { extra: viaCost, rip: [] };
+          } else {
+            let extra = viaCost;
+            let rippable = true;
+            for (const id of r.blocking) {
+              if (!isRippable(ctx.layout, ctx.lattice, id, net)) { rippable = false; break; }
+              extra += ripCost(startRipup, ctx.ripHistory, id);
+            }
+            if (rippable) {
+              extra += cellHistory(startRipup, ctx.ripHistory, usable[li]!, pt);
+              cached = { extra, rip: r.blocking };
+            } else {
+              cached = null;
+            }
+          }
+        }
+        fitCache.set(key, cached);
+      }
+      return cached;
     };
 
+    const softCaches = soft ? usable.map(() => new Map<number, boolean>()) : [];
     const nodeFree = soft
       ? (layer: number, gx: number, gy: number): boolean => {
           const q = quilts[layer]!;
           if (q.isFree(gx, gy)) return true;
+          const sc = softCaches[layer]!;
+          const key = (gx + 0x40000) * 0x80000 + (gy + 0x40000);
+          const c = sc.get(key);
+          if (c !== undefined) return c;
           const r = pointFree(ctx.layout, ctx.lattice, usable[layer]!, pointOf(gx, gy), profile, ignore, profile.width);
-          if (r.ok) return true;
-          for (const id of r.blocking) if (!isRippable(ctx.layout, ctx.lattice, id, net)) return false;
-          return true;
+          let ok = r.ok;
+          if (!ok) {
+            ok = true;
+            for (const id of r.blocking) if (!isRippable(ctx.layout, ctx.lattice, id, net)) { ok = false; break; }
+          }
+          sc.set(key, ok);
+          return ok;
         }
       : (layer: number, gx: number, gy: number): boolean => quilts[layer]!.isFree(gx, gy);
     const space: LayeredSpace = {
@@ -906,31 +1304,36 @@ function tryRouteLayered(
     const starts = startLayers.map((layer) => { const c = cellOf(from); return { layer, gx: c.gx, gy: c.gy }; });
     const cells = (region.gx1 - region.gx0 + 1) * (region.gy1 - region.gy0 + 1) * usable.length;
     const reachGoal = (layer: number, gx: number, gy: number): boolean =>
-      sweepClear(ctx.layout, ctx.lattice, usable[layer]!, { a: pointOf(gx, gy), b: to }, profile, ignore, profile.width).ok;
+      sweepClearOk(ctx.layout, ctx.lattice, usable[layer]!, { a: pointOf(gx, gy), b: to }, profile, ignore, profile.width);
     const corridorBias = corridor ? corridorBiasLayered(corridor, usable, pointOf) : undefined;
-    const res = aStarLayered(space, {
-      starts, goalCell: goal, goalLayers, region, dirs, stepCost, minCost,
-      bendCost: ctx.settings.bendCost, viaFloor: viaCost, reachGoal,
-      maxPops: Math.min(MAX_POPS, Math.max(6000, cells)),
-      ...(deadline !== undefined ? { deadline } : {}),
-      ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
-      ...(corridorBias ? { corridorBias } : {}),
-    });
-    if (!res.ok) {
-      if (deadline !== undefined && now() > deadline) return false;
-      if (abortRequested(ctx)) return false;
-      continue;
+    const attempts = soft ? [false] : [false, true];
+    for (const checkEdges of attempts) {
+      hardCheckEdges = checkEdges;
+      const res = aStarLayered(space, {
+        starts, goalCell: goal, goalLayers, region, dirs, stepCost, minCost,
+        bendCost, viaFloor: viaCost, reachGoal,
+        hWeight: soft ? 1.25 : 1.06,
+        maxPops: Math.min(soft ? 20_000 : MAX_POPS, Math.max(6000, cells)),
+        ...(deadline !== undefined ? { deadline } : {}),
+        ...(ctx.hooks?.signal ? { signal: ctx.hooks.signal } : {}),
+        ...(corridorBias ? { corridorBias } : {}),
+      });
+      if (!res.ok) {
+        if (deadline !== undefined && now() > deadline) return false;
+        if (abortRequested(ctx)) return false;
+        break;
+      }
+      if (soft && res.rip.length > 0) {
+        const budget = perConnRipBudget(ctx);
+        if (res.rip.length > budget) break;
+        const mark = ctx.journal.mark();
+        ripAll(ctx, res.rip);
+        if (insertLayeredTrail(ctx, net, res.path, usable, to, profile, ignore)) { ctx.ripped += res.rip.length; return true; }
+        ctx.journal.rewind(mark);
+        break;
+      }
+      if (insertLayeredTrail(ctx, net, res.path, usable, to, profile, ignore)) return true;
     }
-    if (soft && res.rip.length > 0) {
-      const budget = perConnRipBudget(ctx);
-      if (res.rip.length > budget) continue;
-      const mark = ctx.journal.mark();
-      ripAll(ctx, res.rip);
-      if (insertLayeredTrail(ctx, net, res.path, usable, to, profile, ignore)) { ctx.ripped += res.rip.length; return true; }
-      ctx.journal.rewind(mark);
-      continue;
-    }
-    if (insertLayeredTrail(ctx, net, res.path, usable, to, profile, ignore)) return true;
   }
   return false;
 }
@@ -963,7 +1366,7 @@ function insertLayeredTrail(ctx: RouteCtx, net: number | null, path: ReadonlyArr
   // Insert Barrels first so the legs treat them as same-net (K-01 joints).
   for (const b of barrels) {
     const cand = pickBarrel(profile, b.a, b.b);
-    if (!cand || !barrelFits(ctx.layout, ctx.lattice, b.at, cand, profile, ignore).ok) { ctx.journal.rewind(mark); return false; }
+    if (!cand || !barrelFitsOk(ctx.layout, ctx.lattice, b.at, cand, profile, ignore)) { ctx.journal.rewind(mark); return false; }
     ctx.journal.addBarrel({ net, at: b.at, form: cand.form, fromSheet: cand.fromSheet, toSheet: cand.toSheet, kind: cand.kind, hold: "free" });
   }
   for (const leg of legs) {
@@ -992,13 +1395,22 @@ function gridStep(ctx: RouteCtx, profile: Profile, from: Pt, to: Pt): number {
   return Math.max(1, Math.min(pitch, Math.max(1, Math.floor(span / 2)) || pitch));
 }
 
-function gridRegion(ctx: RouteCtx, from: Pt, to: Pt, step: number): { gx0: number; gy0: number; gx1: number; gy1: number; step: number } | undefined {
+function gridRegion(ctx: RouteCtx, from: Pt, to: Pt, step: number, wide = false): { gx0: number; gy0: number; gx1: number; gy1: number; step: number } | undefined {
   const bb: Box = { x0: Math.min(from.x, to.x), y0: Math.min(from.y, to.y), x1: Math.max(from.x, to.x), y1: Math.max(from.y, to.y) };
   const span = Math.max(bb.x1 - bb.x0, bb.y1 - bb.y0);
-  const inflate = Math.max(8 * step, Math.round(0.5 * span));
+  const minInflate = Math.max(8 * step, Math.round(0.5 * span));
+  let inflate = minInflate;
+  if (wide) {
+    const wantInflate = Math.max(32 * step, Math.round(2.0 * span));
+    const bbW = bb.x1 - bb.x0, bbH = bb.y1 - bb.y0;
+    const maxSpanLu = Math.sqrt(MAX_REGION_CELLS) * step;
+    const maxInflateNoCoarsen = Math.floor(Math.max(0, maxSpanLu - Math.max(bbW, bbH)) / 2);
+    inflate = Math.max(minInflate, Math.min(wantInflate, maxInflateNoCoarsen));
+  }
   let box: Box = { x0: bb.x0 - inflate, y0: bb.y0 - inflate, x1: bb.x1 + inflate, y1: bb.y1 + inflate };
-  if (ctx.layout.rim && ctx.layout.rim.outline.length >= 2) {
-    const rb = boxOfPts(ctx.layout.rim.outline);
+  const rpts = rimAllPts(ctx.layout);
+  if (rpts.length >= 2) {
+    const rb = boxOfPts(rpts);
     const pad = step;
     box = {
       x0: Math.max(box.x0, rb.x0 - pad), y0: Math.max(box.y0, rb.y0 - pad),
@@ -1611,7 +2023,14 @@ function runLegacyPasses(ctx: RouteCtx): PassOutcome {
     if (abortRequested(ctx)) { aborted = true; stoppedBy = "abort"; break; }
     if (timeUp(ctx)) { timedOut = true; stoppedBy = "timeBudget"; break; }
 
-    const connections = orderConnections(ctx, connectionsOf(ctx), rescueMode && pass > 0);
+    const rawConns = connectionsOf(ctx);
+    // On pass 0 (stabilising greedy pass), route short local pin-to-pin connections first so they
+    // take clean 0-via straight runs before long cross-board nets slice through dense pin fields.
+    // From pass 2 onward, prioritise previously-failed connections (Nair difficulty order) so
+    // chronically congested nets route ahead of newly-ripped easy neighbours.
+    const connections = pass === 0 && maxItems === undefined
+      ? rawConns.slice().sort((a, b) => (a.airlineLu - b.airlineLu) || (a.net - b.net) || (a.from - b.from) || (a.to - b.to))
+      : orderConnections(ctx, rawConns, (rescueMode || pass >= 2) && pass > 0);
     const cur = connections.length;
     // "Progress" is a drop in the fewest-incomplete seen (settings.md): negotiated congestion can
     // re-complete ripped nets every pass without ever improving, so counting Track insertions would
@@ -1632,9 +2051,11 @@ function runLegacyPasses(ctx: RouteCtx): PassOutcome {
     ctx.ripupActive = pass > 0;
     // PathFinder present sharing is a within-pass term: clear it at the start of every pass.
     ctx.ripHistory.resetPresent();
+    ctx.rippedNets.clear();
 
     passes++;
     let completedThisPass = 0;
+    const rippedBeforePass = ctx.ripped;
     const done = new Map<string, boolean>();
 
     for (const conn of connections) {
@@ -1668,8 +2089,25 @@ function runLegacyPasses(ctx: RouteCtx): PassOutcome {
       ctx.hooks?.onConnection?.({ net: netName, from: String(conn.from), to: String(conn.to), ok, elapsedMs: now() - t0 });
     }
 
-    ctx.hooks?.onPass?.({ pass: passes, incomplete: cur - completedThisPass, elapsedMs: now() - ctx.startMs });
-    ctx.hooks?.onProgress?.({ done: ctx.completed, total: ctx.completed + (cur - completedThisPass), elapsedMs: now() - ctx.startMs });
+    // Complete the "reroute" half of rip-up-and-reroute within this pass: if any free tracks were
+    // ripped during this pass, run one targeted hard-obstacle (no-rip) sweep ONLY over nets that
+    // actually had items ripped (avoiding re-failing already-stuck nets for several seconds).
+    if (ctx.ripupActive && ctx.ripped > rippedBeforePass && ctx.rippedNets.size > 0 && maxItems === undefined && !timedOut && !aborted) {
+      ctx.ripupActive = false;
+      const healConns = connectionsOf(ctx);
+      for (const hconn of healConns) {
+        if (!ctx.rippedNets.has(hconn.net)) continue;
+        if (abortRequested(ctx)) { aborted = true; stoppedBy = "abort"; break; }
+        if (timeUp(ctx)) { timedOut = true; stoppedBy = "timeBudget"; break; }
+        if (routeConnection(ctx, hconn)) {
+          ctx.completed++;
+        }
+      }
+    }
+
+    const estInc = Math.max(0, cur - completedThisPass);
+    ctx.hooks?.onPass?.({ pass: passes, incomplete: estInc, elapsedMs: now() - ctx.startMs });
+    ctx.hooks?.onProgress?.({ done: ctx.completed, total: ctx.completed + estInc, elapsedMs: now() - ctx.startMs });
 
     void completedThisPass;
     if (timedOut || aborted || stoppedBy === "maxItems") break;
@@ -1703,6 +2141,7 @@ export function createCtx(layout: Layout, settings: RouteSettings, hooks?: Route
     preferDir: defaultPreferDirs(layout),
     planeSheets: new Set(layout.stack.filter((s) => s.role === "plane").map((s) => s.id)),
     contention: new Map(),
+    rippedNets: new Set(),
   };
 }
 

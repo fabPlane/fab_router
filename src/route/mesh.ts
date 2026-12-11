@@ -104,8 +104,10 @@ export interface Mesh {
 function boardBox(layout: Layout): Box {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   const eat = (p: Pt) => { if (p.x < x0) x0 = p.x; if (p.y < y0) y0 = p.y; if (p.x > x1) x1 = p.x; if (p.y > y1) y1 = p.y; };
-  if (layout.rim && layout.rim.outline.length > 0) {
-    for (const p of layout.rim.outline) eat(p);
+  if (layout.rim) {
+    const extra = (layout.rim as typeof layout.rim & { outers?: readonly (readonly Pt[])[] }).outers;
+    const rings = extra && extra.length > 0 ? extra : [layout.rim.outline];
+    for (const ring of rings) for (const p of ring) eat(p);
   } else {
     for (const pad of layout.pads) eat(pad.at);
     for (const b of layout.barrels) eat(b.at);

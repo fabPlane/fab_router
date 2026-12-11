@@ -269,11 +269,14 @@ export function buildTileField(
 
 /** Clip `region` to the Rim's bounding box, keeping it non-empty (copper must stay on the board). */
 function clampToRim(layout: Layout, region: Box): Box {
-  if (!layout.rim || layout.rim.outline.length < 2) return region;
+  if (!layout.rim) return region;
+  const extra = (layout.rim as typeof layout.rim & { outers?: readonly (readonly Pt[])[] }).outers;
+  const rings = extra && extra.length > 0 ? extra : [layout.rim.outline];
   let rx0 = Infinity, ry0 = Infinity, rx1 = -Infinity, ry1 = -Infinity;
-  for (const p of layout.rim.outline) {
+  for (const ring of rings) for (const p of ring) {
     rx0 = Math.min(rx0, p.x); ry0 = Math.min(ry0, p.y); rx1 = Math.max(rx1, p.x); ry1 = Math.max(ry1, p.y);
   }
+  if (!isFinite(rx0)) return region;
   const clipped = clipBox(region, { x0: rx0, y0: ry0, x1: rx1, y1: ry1 });
   return clipped ?? region;
 }
