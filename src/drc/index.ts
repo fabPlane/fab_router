@@ -1,7 +1,7 @@
 /**
  * `src/drc` — design-rule check, connectivity and statistics (docs/DESIGN.md §5; semantics in
  * spec/rules/drc.md and spec/rules/connectivity.md). Literature: Tarjan (1975) union-find for
- * connectivity; Kruskal (1956) for the required-connection spanning tree; Shewchuk (1997) for
+ * connectivity; Prim (1957) for the required-connection spanning tree; Shewchuk (1997) for
  * why the decisions are exact.
  *
  * `checkDrc`, `layoutStats` and `requiredConnections` are the bodies behind the public API

@@ -10,10 +10,11 @@
  * terminal (K-08) — except SRJ Prior copper (a Pour with origin "prior"), which is attachable
  * helper copper and never an independent terminal (K-14/K-16, spec/formats/srj.md J-34): it joins
  * its net's copper like any Pour but adds no required link, and a route completes a connection by
- * touching it. `requiredConnectionsOf` is Kruskal's (1956) minimum spanning tree over the
- * terminal components of a net, edge weight = the smallest Euclidean distance between a Pad
- * centre / Barrel centre / Pour vertex of one and of the other, ties broken by the lower item
- * id pair (K-11; docs/DESIGN.md §5).
+ * touching it. `requiredConnectionsOf` is a minimum spanning tree over the terminal components
+ * of a net, edge weight = the smallest Euclidean distance between a Pad centre / Barrel centre
+ * / Pour vertex of one and of the other, ties broken by the lower item id pair (K-11; docs/DESIGN.md
+ * §5). An implicit dense Prim scan retains the same edges and sorted order as the original Kruskal
+ * implementation without a complete graph of allocated edges.
  *
  * Public surface: ItemCat, ConnItem, NetComponents, Connectivity, connectivity,
  * requiredConnectionsOf, incompleteCount.
@@ -220,11 +221,62 @@ function anchorsOf(it: ConnItem): readonly Pt[] {
   }
 }
 
-/** The required connections of one net: Kruskal over its terminal components (K-11). */
+interface Anchor { p: Pt; id: number }
+interface Edge { d2: number; idA: number; idB: number }
+
+/**
+ * Dense Prim on the implicit complete graph, with the original Kruskal edge order
+ * (squared distance, lower item id, higher item id). Every component-pair edge has a
+ * unique item id pair: with this strict order the cut rule selects the exact same tree
+ * as Kruskal. Sorting only the selected edges also preserves the API's output order.
+ *
+ * Each cross-component anchor pair is visited once. Keep only the lightest crossing
+ * edge per unvisited component instead of materialising and sorting n(n−1)/2 edges.
+ * Components without anchors have no edges (as in the previous implementation).
+ */
+function terminalMst(comps: readonly Anchor[][], netId: number): Connection[] {
+  const n = comps.length;
+  const inTree = new Uint8Array(n);
+  const bestD2 = new Float64Array(n).fill(Infinity);
+  const bestA = new Float64Array(n).fill(Infinity);
+  const bestB = new Float64Array(n).fill(Infinity);
+  const edges: Edge[] = [];
+  const less = (d2: number, idA: number, idB: number, j: number): boolean =>
+    d2 < bestD2[j]! || (d2 === bestD2[j]! &&
+      (idA < bestA[j]! || (idA === bestA[j]! && idB < bestB[j]!)));
+
+  let current = comps.findIndex(c => c.length > 0);
+  while (current >= 0) {
+    inTree[current] = 1;
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      for (const x of comps[current]!) {
+        for (const y of comps[j]!) {
+          const d2 = dist2PtPt(x.p, y.p);
+          if (d2 > bestD2[j]!) continue;
+          const idA = Math.min(x.id, y.id), idB = Math.max(x.id, y.id);
+          if (less(d2, idA, idB, j)) {
+            bestD2[j] = d2; bestA[j] = idA; bestB[j] = idB;
+          }
+        }
+      }
+    }
+    let next = -1;
+    for (let j = 0; j < n; j++) {
+      if (inTree[j] || bestA[j] === Infinity) continue;
+      if (next < 0 || less(bestD2[j]!, bestA[j]!, bestB[j]!, next)) next = j;
+    }
+    if (next >= 0) edges.push({ d2: bestD2[next]!, idA: bestA[next]!, idB: bestB[next]! });
+    current = next;
+  }
+  edges.sort((x, y) => x.d2 - y.d2 || x.idA - y.idA || x.idB - y.idB);
+  return edges.map(e => ({ net: netId, from: e.idA, to: e.idB, airlineLu: Math.sqrt(e.d2) }));
+}
+
+/** The required connections of one net: MST over its terminal components (K-11). */
 export function requiredConnectionsOf(conn: Connectivity, netId: number): Connection[] {
   const nc = conn.nets[netId];
   if (!nc || nc.terminal.length < 2) return [];
-  interface Anchor { p: Pt; id: number }
   const comps: Anchor[][] = nc.terminal.map((ci) => {
     const anchors: Anchor[] = [];
     for (const id of nc.components[ci]!) {
@@ -233,33 +285,7 @@ export function requiredConnectionsOf(conn: Connectivity, netId: number): Connec
     }
     return anchors;
   });
-  interface Edge { d2: number; idA: number; idB: number; a: number; b: number }
-  const edges: Edge[] = [];
-  for (let i = 0; i < comps.length; i++) {
-    for (let j = i + 1; j < comps.length; j++) {
-      let best: Edge | undefined;
-      for (const x of comps[i]!) {
-        for (const y of comps[j]!) {
-          const d2 = dist2PtPt(x.p, y.p);
-          if (best && d2 > best.d2) continue;
-          const idA = Math.min(x.id, y.id), idB = Math.max(x.id, y.id);
-          if (!best || d2 < best.d2 || idA < best.idA || (idA === best.idA && idB < best.idB)) best = { d2, idA, idB, a: i, b: j };
-        }
-      }
-      if (best) edges.push(best);
-    }
-  }
-  edges.sort((x, y) => x.d2 - y.d2 || x.idA - y.idA || x.idB - y.idB);
-  const uf = new UnionFind();
-  comps.forEach((_, i) => uf.add(i));
-  const out: Connection[] = [];
-  for (const e of edges) {
-    if (uf.find(e.a) === uf.find(e.b)) continue;
-    uf.union(e.a, e.b);
-    out.push({ net: netId, from: e.idA, to: e.idB, airlineLu: Math.sqrt(e.d2) });
-    if (out.length === comps.length - 1) break;
-  }
-  return out;
+  return terminalMst(comps, netId);
 }
 
 /** K-09: terminal components − 1 for a net (0 when fewer than two). */
@@ -392,7 +418,7 @@ export function netIncompleteCount(layout: Layout, lattice: Lattice, netId: numb
   return netConnectivity(layout, lattice, netId).incomplete;
 }
 
-/** Fast single-net K-11 required connections (Kruskal MST over `netId`'s terminal components). */
+/** Fast single-net K-11 required connections (MST over `netId`'s terminal components). */
 export function netRequiredConnections(layout: Layout, lattice: Lattice, netId: number): Connection[] {
   const g = netConnectivity(layout, lattice, netId);
   if (g.incomplete === 0) return [];
@@ -416,7 +442,6 @@ export function netRequiredConnections(layout: Layout, lattice: Lattice, netId: 
     })) terminal.push(i);
   });
   if (terminal.length < 2) return [];
-  interface Anchor { p: Pt; id: number }
   const comps: Anchor[][] = terminal.map((ci) => {
     const anchors: Anchor[] = [];
     for (const id of components[ci]!) {
@@ -425,33 +450,5 @@ export function netRequiredConnections(layout: Layout, lattice: Lattice, netId: 
     }
     return anchors;
   });
-  interface Edge { d2: number; idA: number; idB: number; a: number; b: number }
-  const edges: Edge[] = [];
-  for (let i = 0; i < comps.length; i++) {
-    for (let j = i + 1; j < comps.length; j++) {
-      let best: Edge | undefined;
-      for (const x of comps[i]!) {
-        for (const y of comps[j]!) {
-          const d2 = dist2PtPt(x.p, y.p);
-          if (best && d2 > best.d2) continue;
-          const idA = Math.min(x.id, y.id), idB = Math.max(x.id, y.id);
-          if (!best || d2 < best.d2 || idA < best.idA || (idA === best.idA && idB < best.idB)) {
-            best = { d2, idA, idB, a: i, b: j };
-          }
-        }
-      }
-      if (best) edges.push(best);
-    }
-  }
-  edges.sort((x, y) => x.d2 - y.d2 || x.idA - y.idA || x.idB - y.idB);
-  const kuf = new UnionFind();
-  comps.forEach((_, i) => kuf.add(i));
-  const out: Connection[] = [];
-  for (const e of edges) {
-    if (kuf.find(e.a) === kuf.find(e.b)) continue;
-    kuf.union(e.a, e.b);
-    out.push({ net: netId, from: e.idA, to: e.idB, airlineLu: Math.sqrt(e.d2) });
-    if (out.length === comps.length - 1) break;
-  }
-  return out;
+  return terminalMst(comps, netId);
 }
