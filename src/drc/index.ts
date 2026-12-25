@@ -67,15 +67,21 @@ export interface Analysis {
   ignored: Set<number>;
 }
 
-/** One pass over the Layout: Lattice, joins and components, Violations, required connections. */
-export function analyse(layout: Layout, opts?: DrcOptions & StatsOptions, lattice?: Lattice): Analysis {
+/** Geometry and counts shared by DRC and statistics. Statistics do not need the K-11 edge list. */
+function analyseGeometry(layout: Layout, opts?: DrcOptions & StatsOptions, lattice?: Lattice): Omit<Analysis, "incompletes"> {
   const lat = lattice ?? buildLattice(layout);
   const conn = connectivity(layout, lat);
   const violations = checkSpacing(layout, lat, spacingOptionsOf(layout, opts));
   const ignored = ignoredNets(layout, opts?.ignoreNetGroups);
+  return { lattice: lat, connectivity: conn, violations, ignored };
+}
+
+/** One pass over the Layout: Lattice, joins and components, Violations, required connections. */
+export function analyse(layout: Layout, opts?: DrcOptions & StatsOptions, lattice?: Lattice): Analysis {
+  const a = analyseGeometry(layout, opts, lattice);
   const incompletes: Incomplete[] = [];
-  for (const n of layout.nets) if (!ignored.has(n.id)) incompletes.push(...requiredConnectionsOf(conn, n.id));
-  return { lattice: lat, connectivity: conn, violations, incompletes, ignored };
+  for (const n of layout.nets) if (!a.ignored.has(n.id)) incompletes.push(...requiredConnectionsOf(a.connectivity, n.id));
+  return { lattice: a.lattice, connectivity: a.connectivity, violations: a.violations, incompletes, ignored: a.ignored };
 }
 
 export function checkDrc(layout: Layout, opts?: DrcOptions): DrcResult {
@@ -84,7 +90,7 @@ export function checkDrc(layout: Layout, opts?: DrcOptions): DrcResult {
 }
 
 export function layoutStats(layout: Layout, opts?: StatsOptions): LayoutStats {
-  const a = analyse(layout, opts);
+  const a = analyseGeometry(layout, opts);
   return statsOf(layout, a.connectivity, a.violations, a.ignored);
 }
 

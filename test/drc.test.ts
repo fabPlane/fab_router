@@ -23,7 +23,7 @@ import { dist2 } from "../src/geom/index.ts";
 import type { DrillDisk } from "../src/lattice/index.ts";
 import { barrelShapesOn, barrelSheets, drillOfBarrel, drillOfPad, fenceShape, padShapesOn, rimLegCount, rimLegShape, trackLegCount, trackLegShape } from "../src/lattice/index.ts";
 import { crossesEdge, withinRim } from "../src/route/index.ts";
-import { checkDrc, layoutStats, requiredConnections } from "../src/drc/index.ts";
+import { analyse, checkDrc, layoutStats, requiredConnections, statsOf } from "../src/drc/index.ts";
 import { makeSpacingTable } from "../src/layout/index.ts";
 import { KIND_NULL, rect, synthLayout } from "./helpers/synth.ts";
 
@@ -440,6 +440,21 @@ describe("clearance (DR-01 … DR-11)", () => {
 });
 
 describe("layoutStats", () => {
+  test("statistics match full DRC analysis, including ignored groups and high-fanout nets", () => {
+    const grid = board({ pads: Array.from({length: 256}, (_, i) =>
+      pad(i + 1, i % 16 === 0 ? 2 : 0, { x: (i % 16) * 20000, y: Math.floor(i / 16) * 20000 })) });
+    for (const L of [grid, ...[1, 2, 7].map(seed => synthLayout({ seed }))]) {
+      const before = JSON.stringify(L);
+      for (const opts of [undefined, { ignoreNetGroups: [L.netGroups[1]!.name] }]) {
+        const full = analyse(L, opts);
+        expect(layoutStats(L, opts)).toEqual(statsOf(L, full.connectivity, full.violations, full.ignored));
+        expect(layoutStats(L, opts).connections.incomplete).toBe(full.incompletes.length);
+        expect(checkDrc(L, opts).counts.violations).toBe(full.violations.length);
+      }
+      expect(JSON.stringify(L)).toBe(before);
+    }
+  });
+
   test("Barrel spans, Track geometry and fanout", () => {
     const L = board({
       pads: [pad(1, 0, { x: 0, y: 0 }), pad(2, 0, { x: 200000, y: 200000 }), pad(3, 1, { x: -100000, y: 0 }), pad(4, null, { x: -200000, y: 0 })],
