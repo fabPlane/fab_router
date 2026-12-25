@@ -133,7 +133,8 @@ every query. Track legs are indexed individually. Results come back in ascending
   at, rule }`. Router-added violations = after − before.
 - `connect.ts`: union-find per net over Track–Pad, Track–Track, Barrel spans, Pour joins, plane
   Sheets. `incompletes(net) = components − 1`. `requiredConnections(layout)` = minimum spanning
-  tree over components by nearest-pad distance, Kruskal, deterministic ties `(distance, idA, idB)`.
+  tree over components by nearest-pad distance, implicit dense Prim (Kruskal-equivalent),
+  deterministic ties `(distance, idA, idB)`.
 - `stats.ts`: `LayoutStats` with the vocabulary the acceptance suite compares
   (`spec/api/contract.md`).
 
